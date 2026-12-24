@@ -31,10 +31,23 @@
 			"Bash(gh run view *)",
 			"Bash(gh run watch *)",
 			"Bash(gh run rerun *)",
-			"Bash(git push)"
+			"Bash(git push)",
+			"mcp__codegraph__*",
+			"Bash(codegraph explore *)"
 		]
 	},
 	"hooks": {
+		"SessionStart": [
+			{
+				"matcher": "startup",
+				"hooks": [
+					{
+						"type": "command",
+						"command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/codegraph-check.mjs\""
+					}
+				]
+			}
+		],
 		"PreToolUse": [
 			{
 				"matcher": "ExitPlanMode",
