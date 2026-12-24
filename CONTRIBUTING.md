@@ -10,6 +10,27 @@ a real WordPress site.
 npm install
 ```
 
+### AI agents: CodeGraph (optional, recommended)
+
+The repo is set up for [CodeGraph](https://github.com/colbymchenry/codegraph), a local code graph that AI agents
+(Claude Code, GitHub Copilot, ...) query over MCP instead of grepping file by file. Nothing leaves your machine.
+
+-   **Every clone:** `npm install` already builds the index (`.codegraph/`) via the `prepare` script, using the
+    version pinned in `devDependencies`. It is skipped in CI and never fails the install.
+-   **Once per machine:** run
+
+    ```sh
+    npm run setup:ai
+    ```
+
+    It installs that pinned `codegraph` CLI globally (`npm i -g`), turns its telemetry off, and registers the MCP
+    server in your user-level config for Claude Code, the GitHub Copilot CLI and JetBrains Copilot. Use other agents?
+    `CODEGRAPH_TARGETS=auto npm run setup:ai` wires whatever it detects (or pass a comma-separated list, e.g.
+    `cursor,codex`). Restart your agents afterwards. Re-run it after a Dependabot bump to keep the global CLI in step.
+-   **Don't commit the graph.** Only `.codegraph/.gitignore` is tracked; `codegraph.db` is a binary, per-machine
+    file that rebuilds in about a second and would conflict on every merge.
+-   **Undo:** `codegraph uninstall` (agent configs and CLI), `codegraph uninit` (this clone's index).
+
 Run the CLI straight from source with `tsx` - no build step needed while iterating:
 
 ```sh

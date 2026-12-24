@@ -47,6 +47,7 @@
 		"yaml": "^2.9.0"
 	},
 	"devDependencies": {
+		"@colbymchenry/codegraph": "1.6.7",
 		"@types/cli-progress": "^3.11.6",
 		"@types/node": "^26.4.1",
 		"@wordpress/eslint-plugin": "^27.0.0",
@@ -66,6 +67,7 @@
 		"wrapido": "tsx src/bin.ts",
 		"build": "tsup",
 		"prepack": "npm run build",
+		"prepare": "node scripts/codegraph.mjs index",
 		"dev": "tsup --watch",
 		"test": "npm run test:unit && npm run test:integration",
 		"test:unit": "wp-scripts test-unit-js --project unit",
@@ -87,7 +89,8 @@
 		"lint:pkg-json": "wp-scripts lint-pkg-json",
 		"format": "wp-scripts format",
 		"sync:plugins": "node scripts/sync-agent-plugins.js",
-		"check:plugins": "node scripts/sync-agent-plugins.js --check"
+		"check:plugins": "node scripts/sync-agent-plugins.js --check",
+		"setup:ai": "node scripts/codegraph.mjs setup"
 	},
 	"overrides": {
 		"esbuild": "^0.28.1",

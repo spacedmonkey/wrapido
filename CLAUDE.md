@@ -23,9 +23,25 @@ npm run lint:pkg-json   # wp-scripts lint-pkg-json (validates package.json, via 
 npm run format          # wp-scripts format (WordPress/Gutenberg coding standards, via @wordpress/prettier-config)
 npm run sync:plugins    # regenerate gemini-extension.json, .cursor-plugin/ and .codex-plugin/ from .claude-plugin/plugin.json (the only hand-edited manifest)
 npm run check:plugins   # CI: fail if those are stale, plugin.json's version != package.json's, or a skills/*/SKILL.md breaks the agentskills.io name/description rules
+npm run setup:ai        # once per machine: global CodeGraph CLI (pinned devDependency version), telemetry off, MCP server wired into Claude Code/Copilot CLI/JetBrains Copilot (CODEGRAPH_TARGETS=auto for other agents), then index this clone
 ```
 
 Run a single unit test file: `npx vitest run --project unit formatter.test.ts`. Run a single unit test by name: `npx vitest run --project unit -t "name substring"`. The integration suite (split across `test/integration/cli-core.test.ts`, `cli-core-routing.test.ts`, `cli-meta.test.ts`, `cli-auth.test.ts`, `cli-auth-oauth2.test.ts`, and `cli-batch.test.ts`, so Vitest can run the files in parallel) spawns the _built_ CLI (`dist/cli.js`, via `test/integration/fixtures/run-cli.ts`'s shared `runCli` helper) against an in-process HTTP fixture server (`test/integration/fixtures/server.ts`) — `npm run test:integration`/`test:integration:watch`'s `pretest:*` hooks build it once automatically, but a direct `npx vitest run/watch ...` (bypassing that hook) needs a prior `npm run build`. That hook only builds once at the start, though — `dist/cli.js` doesn't stay in sync with further `src/` edits during a `test:integration:watch` session the way `tsx` used to; run `npm run dev` (`tsup --watch`) in a second terminal alongside it, or re-run `npm run build` manually, to pick those up. Even spawning the pre-built CLI is still real subprocess overhead, so this suite is slower (seconds, not ms) than the unit tests — expect that when iterating. Run just one file with `npx vitest run test/integration/cli-core.test.ts` or `npx vitest run --project integration -t "name substring"`.
+
+### CodeGraph (AI code graph, optional)
+
+`prepare` (`scripts/codegraph.mjs index`) builds or syncs this clone's `.codegraph/` index on every local `npm install` (skipped when `CI` is set; never fails the install), and the MCP server keeps it fresh while agents run. Only `.codegraph/.gitignore` is committed: never commit `codegraph.db` (binary, per-machine, per-version, rebuilds in about a second). There is deliberately no root `.mcp.json`: the repo root is also the wrapido agent plugin's root (`.claude-plugin/marketplace.json`'s `"source": "./"`), so one would ship to every plugin user; the server is wired per machine by `npm run setup:ai` instead. `.claude/hooks/codegraph-check.mjs` (SessionStart) reminds you when the CLI or index is missing.
+
+<!-- CODEGRAPH_START -->
+## CodeGraph
+
+In repositories indexed by CodeGraph (a `.codegraph/` directory exists at the repo root), reach for it BEFORE grep/find or reading files when you need to understand or locate code:
+
+- **MCP tool** (when available): `codegraph_explore` answers most code questions in one call — the relevant symbols' verbatim source plus the call paths between them, including dynamic-dispatch hops grep can't follow. Name a file or symbol in the query to read its current line-numbered source. If it's listed but deferred, load it by name via tool search.
+- **Shell** (always works): `codegraph explore "<symbol names or question>"` prints the same output.
+
+If there is no `.codegraph/` directory, skip CodeGraph entirely — indexing is the user's decision.
+<!-- CODEGRAPH_END -->
 
 ### Coding standards
 
