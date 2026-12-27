@@ -3018,7 +3018,7 @@ async function runRestCommandOnce(
 		context: flags.context,
 		fields: requestFields,
 		bodyOverride: resolveBodyOverride( flags.body ),
-		responseFields: flags.fields,
+		responseFields: flags.fields ?? idOnlyResponseFields( parsed, flags ),
 	} );
 
 	if (
@@ -3132,6 +3132,32 @@ async function runRestCommandOnce(
 		color: flags.color,
 	} );
 	return { output, exitCode: 0 };
+}
+
+/**
+ * For a `list` whose output only ever reads each item's `id` (`--format=ids`)
+ * or the item count (`--format=count`), asks the API for just the `id` field
+ * (`_fields=id`): the output is identical, but a page of full posts can be
+ * hundreds of kilobytes where the ids are a few bytes. Not for slug-keyed
+ * routes (`_fields` would drop their keys), nor when `--fields`/`--field` is
+ * given (those already pick the fields), nor when the user passed their own
+ * `_fields` query arg.
+ * @param parsed The parsed command.
+ * @param flags  Global CLI flags.
+ * @return `'id'`, or undefined to request every field as usual.
+ */
+function idOnlyResponseFields(
+	parsed: ParsedCommand,
+	flags: GlobalFlags
+): string | undefined {
+	return parsed.mode === 'verb' &&
+		parsed.verb === 'list' &&
+		( flags.format === 'ids' || flags.format === 'count' ) &&
+		! flags.field &&
+		! ( '_fields' in parsed.fields ) &&
+		! isKeyedRoute( parsed.route )
+		? 'id'
+		: undefined;
 }
 
 /**

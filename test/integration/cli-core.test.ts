@@ -18,7 +18,12 @@ import {
  * Internal dependencies
  */
 import { runCli } from './fixtures/run-cli.js';
-import { startFixture, type Fixture } from './fixtures/server.js';
+import {
+	getRequestLog,
+	resetRequestLog,
+	startFixture,
+	type Fixture,
+} from './fixtures/server.js';
 
 let fixture: Fixture;
 
@@ -1420,5 +1425,77 @@ describe( 'agent-friendly JSON output', () => {
 			{ env: { AI_AGENT: '1' } }
 		);
 		expect( result.stderr ).toContain( 'agent mode: on (AI_AGENT)' );
+	} );
+} );
+
+describe( 'id-only list output requests only ids', () => {
+	/**
+	 * Runs a command and returns the query strings of its data requests to `route`.
+	 * @param args  The CLI arguments.
+	 * @param route The collection path, e.g. `/wp-json/wp/v2/entries`.
+	 * @return The result and those requests' query strings.
+	 */
+	async function queries( args: string[], route: string ) {
+		resetRequestLog();
+		const result = await run( args );
+		return {
+			result,
+			searches: getRequestLog()
+				.filter( ( r ) => r.method === 'GET' && r.path === route )
+				.map( ( r ) => new URLSearchParams( r.search ) ),
+		};
+	}
+
+	it( 'sends _fields=id for --format=ids and --format=count, with unchanged output', async () => {
+		for ( const format of [ 'ids', 'count' ] ) {
+			const { result, searches } = await queries(
+				[ 'wp/v2', 'widgets', 'list', `--format=${ format }` ],
+				'/wp-json/wp/v2/widgets'
+			);
+			expect( result.exitCode ).toBe( 0 );
+			expect( searches ).toHaveLength( 1 );
+			expect( searches[ 0 ]?.get( '_fields' ) ).toBe( 'id' );
+		}
+		const ids = await run( [ 'wp/v2', 'entries', 'list', '--format=ids' ] );
+		const json = await run( [
+			'wp/v2',
+			'entries',
+			'list',
+			'--format=json',
+		] );
+		expect( ids.stdout ).toBe(
+			( JSON.parse( json.stdout ) as Array< { id: number } > )
+				.map( ( item ) => item.id )
+				.join( ' ' )
+		);
+	} );
+
+	it( 'sends _fields=id on every page of --per_page=-1 --format=ids', async () => {
+		const { result, searches } = await queries(
+			[ 'wp/v2', 'entries', 'list', '--per_page=-1', '--format=ids' ],
+			'/wp-json/wp/v2/entries'
+		);
+		expect( result.exitCode ).toBe( 0 );
+		expect( result.stdout ).toBe(
+			Array.from( { length: 16 }, ( _, i ) => i + 1 ).join( ' ' )
+		);
+		expect( searches.length ).toBeGreaterThan( 1 );
+		for ( const search of searches ) {
+			expect( search.get( '_fields' ) ).toBe( 'id' );
+		}
+	} );
+
+	it( 'leaves other formats, --field and a user _fields alone', async () => {
+		for ( const args of [
+			[ '--format=json' ],
+			[ '--format=ids', '--field=id' ],
+			[ '--format=ids', '--_fields=title' ],
+		] ) {
+			const { searches } = await queries(
+				[ 'wp/v2', 'widgets', 'list', ...args ],
+				'/wp-json/wp/v2/widgets'
+			);
+			expect( searches[ 0 ]?.get( '_fields' ) ).not.toBe( 'id' );
+		}
 	} );
 } );
