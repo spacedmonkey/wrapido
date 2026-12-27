@@ -115,6 +115,8 @@ export interface GlobalFlags {
 	color: boolean;
 	/** Whether to page a command's output through `less`/`$PAGER` on a real terminal (`--no-pager` to disable). */
 	pager: boolean;
+	/** Whether lookups may be served from the on-disk cache (`--no-cache` to disable; default true). */
+	cache?: boolean;
 	quiet: boolean;
 	debug: boolean;
 }

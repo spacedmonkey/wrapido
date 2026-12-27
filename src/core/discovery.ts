@@ -6,6 +6,7 @@ import { prependHTTPS } from '@wordpress/url';
 /**
  * Internal dependencies
  */
+import { cacheDelete, cacheGet, cacheSet, cacheSiteUrl } from './cache.js';
 import { debugLog } from './debug.js';
 import { CliError } from './errors.js';
 import { timedFetch } from './timeout.js';
@@ -86,6 +87,67 @@ async function probe( url: string, debug: boolean ): Promise< boolean > {
 }
 
 /**
+ * The discovery cache key for a site URL, or undefined when the URL can't be
+ * normalized (discovery then runs uncached and fails the usual way).
+ * @param siteUrl The bare site URL or hostname, as given by the user.
+ * @return The normalized site URL.
+ */
+function discoveryKey( siteUrl: string ): string | undefined {
+	try {
+		return cacheSiteUrl( siteUrl.trim() );
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Like {@link resolveApiRoot}, but serves the result from the lookup cache
+ * when it can (see `core/cache.ts`), and says whether it did — so a caller
+ * whose next request fails can {@link forgetApiRoot} and rediscover.
+ * @param siteUrl The bare site URL or hostname, as given by the user.
+ * @param debug   Whether to log each discovery attempt.
+ * @return The REST API root URL, and whether it came from the cache.
+ */
+export async function resolveApiRootCached(
+	siteUrl: string,
+	debug = false
+): Promise< { apiRoot: string; fromCache: boolean } > {
+	const key = discoveryKey( siteUrl );
+	if ( key ) {
+		const cached = cacheGet< string >( 'discovery', key );
+		if ( typeof cached === 'string' ) {
+			return { apiRoot: cached, fromCache: true };
+		}
+	}
+	const apiRoot = await resolveApiRoot( siteUrl, debug );
+	return { apiRoot, fromCache: false };
+}
+
+/**
+ * Drops a site's cached discovery result, e.g. after its cached API root
+ * stopped answering.
+ * @param siteUrl The bare site URL or hostname, as given by the user.
+ */
+export function forgetApiRoot( siteUrl: string ): void {
+	const key = discoveryKey( siteUrl );
+	if ( key ) {
+		cacheDelete( 'discovery', key );
+	}
+}
+
+/**
+ * Records a site's discovery result in the lookup cache.
+ * @param siteUrl The bare site URL or hostname, as given by the user.
+ * @param apiRoot The REST API root it resolved to.
+ */
+export function rememberApiRoot( siteUrl: string, apiRoot: string ): void {
+	const key = discoveryKey( siteUrl );
+	if ( key ) {
+		cacheSet( 'discovery', { siteUrl: key, apiRoot }, key, apiRoot );
+	}
+}
+
+/**
  * Resolve a bare site URL (e.g. "example.com") to its REST API root
  * (e.g. "https://example.com/wp-json/"), following the standard WordPress
  * discovery algorithm: HEAD Link header -> HTML <link> tag -> conventional
@@ -97,6 +159,21 @@ async function probe( url: string, debug: boolean ): Promise< boolean > {
 export async function resolveApiRoot(
 	siteUrl: string,
 	debug = false
+): Promise< string > {
+	const apiRoot = await discoverApiRoot( siteUrl, debug );
+	rememberApiRoot( siteUrl, apiRoot );
+	return apiRoot;
+}
+
+/**
+ * The uncached discovery algorithm behind {@link resolveApiRoot}.
+ * @param siteUrl The bare site URL or hostname, as given by the user.
+ * @param debug   Whether to log each discovery attempt.
+ * @return The resolved REST API root URL.
+ */
+async function discoverApiRoot(
+	siteUrl: string,
+	debug: boolean
 ): Promise< string > {
 	const baseUrl = prependHTTPS( siteUrl.trim() );
 

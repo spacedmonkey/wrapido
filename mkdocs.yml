@@ -18,6 +18,8 @@ nav:
       - Application Passwords: authentication-application-passwords.md
       - OAuth2: authentication-oauth2.md
   - Configuration: configuration.md
+  - Caching: caching.md
+  - Performance: performance.md
   - Meta commands: meta-commands.md
   - Uploading files: uploading-files.md
   - AI agents:

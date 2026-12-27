@@ -81,7 +81,7 @@ interface StoredConfig {
 // `conf` choose an OS-specific one) so the key file sits beside the data.
 // `WRAPIDO_CONFIG_DIR` overrides it, e.g. to give a script or a test run its
 // own throwaway store.
-const configDir =
+export const configDir =
 	process.env.WRAPIDO_CONFIG_DIR || join( homedir(), '.wrapido' );
 const keyFilePath = join( configDir, 'credential-key' );
 const STORE_NAME = 'credentials';

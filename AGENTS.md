@@ -75,7 +75,7 @@ Tips for fewer calls:
 
 ## 4. Facts worth knowing
 
--   Any `--name=value` that isn't a global flag is sent as a WordPress field/query arg. Reserved names: `url username password client-id client-secret token use-auth context format fields field body timeout color pager truncate-length quiet debug help`; use `--body` if an API field collides.
+-   Any `--name=value` that isn't a global flag is sent as a WordPress field/query arg. Reserved names: `url username password client-id client-secret token use-auth context format fields field body timeout color pager no-cache truncate-length quiet debug help`; use `--body` if an API field collides.
 -   `list --format=count` prints the site total (`X-WP-Total`) when sent, else the rows returned. Default `--per_page` is 10 (the route's max, usually 100), newest first. When more pages exist, stderr says `Page 1 of N (T total)`; use `--page=N`, or `--per_page=-1` to get every page in one go (it ignores `--page`, and count never needs it).
 -   Several ids (or `generate --count`): stdout gets every item that succeeded (a JSON array). Each failure is one JSON line on stderr, e.g. `{"error":{...},"id":"99"}` (`"index":N` for `generate`), then `{"not_sent":[...]}`, and the exit code is `1`. `"outcome":"unknown"` means a batch timed out or 5xx'd and those items **may or may not exist**: check with `list`/`get` before retrying, never blindly resend creates. `"outcome":"sent_individually"` is informational: the site refused batching, so wrapido sent the items one by one.
 -   `exists <id>` exits `1` for "not found" and still prints `{"exists":false}` on stdout. An unknown route or namespace exits `1` with `No such route`/`No such namespace` (a JSON error in agent mode).
@@ -87,6 +87,7 @@ Tips for fewer calls:
 -   `types`, `taxonomies`, `statuses` list one row per entry, so `--fields=slug,name` works.
 -   Uploads: the flag is the endpoint's own parameter name: `wrapido wp/v2 media create --file=./img.png --alt_text=...` (a path or `http(s)://` URL; repeat `--file` for a batch). Featured image: upload, then `posts update <id> --featured_media=<media-id>`. Needs `upload_files`.
 -   `--debug` logs every HTTP request (credentials redacted) to stderr.
+-   Route lookups (REST API root, index, route schemas) are cached for 24 hours per site and user, and refreshed automatically when stale data could explain a failure. After changing a site's plugins outside wrapido, run `wrapido cache clear <url>` (or pass `--no-cache` once). `wrapido cache list` shows what's cached.
 -   HTTPS certificates are **not verified**; don't use real credentials on untrusted networks.
 
 Full docs: `docs/agent-mode.md`, `docs/usage.md`, `docs/authentication.md`, `docs/uploading-files.md`.

@@ -108,6 +108,15 @@ export function setDebugOutput( enabled: boolean ): void {
 }
 
 /**
+ * Whether `--debug` is on, for code that logs diagnostics without a `debug`
+ * parameter of its own (e.g. the lookup cache).
+ * @return True under `--debug`.
+ */
+export function isDebugOutput(): boolean {
+	return debugOutput;
+}
+
+/**
  * Starts a terminal spinner, unless spinners are disabled (`--quiet`, agent mode or `--debug`).
  * @param text    Label shown next to the spinner.
  * @param enabled Whether spinners are enabled for this invocation.
@@ -160,11 +169,24 @@ export function notice( message: string, enabled: boolean ): void {
 	if ( ! enabled ) {
 		return;
 	}
+	stderrNotes++;
 	if ( agentMode() ) {
 		process.stderr.write( `${ message }\n` );
 		return;
 	}
 	ora().info( message );
+}
+
+/** How many notices/progress lines this process has printed to stderr. */
+let stderrNotes = 0;
+
+/**
+ * How many notices and progress lines have been printed to stderr so far, so
+ * a caller can tell whether re-running a command would print any of them twice.
+ * @return The running count.
+ */
+export function stderrNoteCount(): number {
+	return stderrNotes;
 }
 
 /** A running progress bar, as returned by {@link createProgressBar}. */
@@ -246,6 +268,7 @@ export function createProgressBar(
 				notice( logMessage, true );
 			},
 			print( line: string ) {
+				stderrNotes++;
 				process.stderr.write( `${ line }\n` );
 			},
 			finish() {
@@ -261,6 +284,7 @@ export function createProgressBar(
 		},
 		WP_CLI_PROGRESS_PRESET
 	);
+	stderrNotes++;
 	bar.start( total, 0, { msg: message } );
 	// cli-progress disables terminal line wrapping (and hides the cursor)
 	// until `stop()`; a Ctrl-C mid-bar would otherwise kill the process
@@ -285,6 +309,7 @@ export function createProgressBar(
 		},
 		print( line: string ) {
 			clearBarLine();
+			stderrNotes++;
 			process.stderr.write( `${ line }\n` );
 		},
 		finish() {

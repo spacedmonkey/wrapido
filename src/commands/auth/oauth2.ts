@@ -19,6 +19,8 @@ import {
 	runOAuth2AuthorizationCodeFlow,
 } from '../../core/auth/oauth2.js';
 import { OAUTH2_AUTH_TYPE } from '../../core/auth/types.js';
+import { warmSiteCache } from '../../core/cache-warm.js';
+import { cacheClear } from '../../core/cache.js';
 import { WpRestClient } from '../../core/client.js';
 import { resolveApiRoot } from '../../core/discovery.js';
 import { CliError, WpApiError } from '../../core/errors.js';
@@ -94,6 +96,12 @@ async function handleLogin(
 		grantType: 'authorization_code',
 		tokenType: 'bearer',
 	} );
+	await warmSiteCache(
+		parsed.url,
+		apiRoot,
+		new OAuth2AuthProvider( accessToken ),
+		flags.debug
+	);
 
 	const note = hadPrevious
 		? ' Replaced the previously stored OAuth2 token for this site — the old one could not be revoked automatically (the WP-API/OAuth2 plugin exposes no REST revocation endpoint); revoke it manually in wp-admin if needed.'
@@ -211,6 +219,14 @@ async function handleAdd(
 			grantType: 'personal_token',
 			tokenType: 'bearer',
 		} );
+		if ( ! parsed.skipVerify ) {
+			await warmSiteCache(
+				parsed.url,
+				apiRoot,
+				new OAuth2AuthProvider( flags.token ),
+				flags.debug
+			);
+		}
 
 		const successLine = success(
 			`Saved an OAuth2 personal token for ${ normalizeSiteUrl(
@@ -260,6 +276,12 @@ async function handleAdd(
 		grantType: 'client_credentials',
 		tokenType: 'bearer',
 	} );
+	await warmSiteCache(
+		parsed.url,
+		apiRoot,
+		new OAuth2AuthProvider( accessToken ),
+		flags.debug
+	);
 
 	const successLine = success(
 		`Saved an OAuth2 access token for ${ normalizeSiteUrl( parsed.url ) }.`
@@ -318,6 +340,7 @@ function handleRemove(
 	parsed: Extract< ParsedAuth, { mode: 'remove' } >
 ): AuthResult {
 	const removed = removeSiteCredential( parsed.url, OAUTH2_AUTH_TYPE );
+	cacheClear( parsed.url );
 	if ( ! removed ) {
 		throw new CliError(
 			`No stored OAuth2 credential for ${ normalizeSiteUrl(
@@ -351,6 +374,7 @@ function handleRemoveAll(): AuthResult {
 	}
 	for ( const site of sites ) {
 		removeSiteCredential( site.url, OAUTH2_AUTH_TYPE );
+		cacheClear( site.url );
 	}
 	return {
 		output: success(

@@ -84,6 +84,45 @@ describe( 'generate via /batch/v1', () => {
 		expect( [ ...ids ].sort( ( a, b ) => a - b ) ).toEqual( ids );
 	} );
 
+	it( 'follows every batched Location, printing each failed follow-up warning in item order', async () => {
+		setBatchBehavior( { maxItems: 3 } );
+		const result = await runCli(
+			[
+				'wp/v2',
+				'widgets',
+				'generate',
+				'--count=7',
+				'--title=bad-location',
+				`--url=${ fixture.baseUrl }`,
+			],
+			{ env: { WRAPIDO_AGENT: '1' } }
+		);
+		expect( result.exitCode ).toBe( 0 );
+		expect( getBatchSizes() ).toEqual( [ 3, 3 ] );
+		const lines = result.stderr.trim().split( '\n' );
+		// Start line, one warning per item (each item's follow-up 404s), done line.
+		expect( lines[ 0 ] ).toBe( 'Generating wp/v2/widgets' );
+		expect(
+			lines.filter( ( l ) =>
+				l.startsWith(
+					'Warning: created, but fetching the new item failed'
+				)
+			)
+		).toHaveLength( 7 );
+		expect( lines.at( -1 ) ).toBe(
+			'Generating wp/v2/widgets: done (7/7).'
+		);
+		// The follow-ups failed, so every item keeps its POST response.
+		const created = JSON.parse( result.stdout ) as Array<
+			Record< string, unknown >
+		>;
+		expect( created.map( ( item ) => item.id ) ).toEqual(
+			[ ...created.map( ( item ) => item.id as number ) ].sort(
+				( a, b ) => a - b
+			)
+		);
+	} );
+
 	it( 'does not batch two items', async () => {
 		const result = await run( [
 			'wp/v2',

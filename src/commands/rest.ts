@@ -29,16 +29,32 @@ import {
 	canBatch,
 	type BatchCapabilities,
 } from '../core/batch.js';
+import {
+	cacheClear,
+	cacheGet,
+	cacheHitCount,
+	cacheSet,
+	isCacheEnabled,
+	setCacheEnabled,
+} from '../core/cache.js';
 import { WpRestClient } from '../core/client.js';
 import { debugLog } from '../core/debug.js';
-import { resolveApiRoot } from '../core/discovery.js';
+import { forgetApiRoot, resolveApiRootCached } from '../core/discovery.js';
 import { CliError, WpApiError, hintFor } from '../core/errors.js';
 import { fetchAllPages } from '../core/fetch-all.js';
-import { followCreatedLocation } from '../core/follow-location.js';
+import {
+	fetchCreatedLocation,
+	followCreatedLocation,
+	settleFollowedLocation,
+	type FollowedLocation,
+} from '../core/follow-location.js';
 import { formatOutput } from '../core/formatter.js';
 import { generateDefaultValue } from '../core/generate-defaults.js';
 import {
-	fetchIndex,
+	bindClientSite,
+	cacheSite,
+	clientSite,
+	loadIndex,
 	routeChildren,
 	resolveRouteInfo,
 	itemRouteKey,
@@ -74,6 +90,8 @@ import {
 	pc,
 	notice,
 	createProgressBar,
+	isDebugOutput,
+	stderrNoteCount,
 	warn,
 } from '../ui.js';
 
@@ -1194,10 +1212,12 @@ function printVerbHelp(
  */
 function assertNamespace( index: IndexResponse, namespace: string ): void {
 	if ( ! index.namespaces.includes( namespace ) ) {
-		throw new CliError(
-			`No such namespace "${ namespace }". Available: ${ index.namespaces.join(
-				', '
-			) }.`
+		throw routeDataError(
+			new CliError(
+				`No such namespace "${ namespace }". Available: ${ index.namespaces.join(
+					', '
+				) }.`
+			)
 		);
 	}
 }
@@ -1214,6 +1234,10 @@ function assertNamespace( index: IndexResponse, namespace: string ): void {
  * @param route       The route name.
  * @param showSpinner Whether to show progress spinners for the underlying requests.
  * @param index       An already-fetched site index to reuse, if the caller has one on hand.
+ * @param refresh     Skip the on-disk lookup cache for the route's OPTIONS
+ *                    schema (still storing the fresh copy), for callers whose
+ *                    output depends on the schema in ways a stale copy
+ *                    couldn't be recovered from (`generate`).
  * @return The route's schema, whether it required a parameter (and, when it
  *         does, that parameter's declared name), and its supported verbs.
  */
@@ -1223,7 +1247,8 @@ async function getRouteSchema(
 	namespace: string,
 	route: string,
 	showSpinner: boolean,
-	index?: IndexResponse
+	index?: IndexResponse,
+	refresh = false
 ): Promise< {
 	schema: RouteSchema;
 	requiresParam: boolean;
@@ -1233,7 +1258,7 @@ async function getRouteSchema(
 	const resolvedIndex =
 		index ??
 		( await withSpinner( 'Fetching API index', showSpinner, () =>
-			fetchIndex( client, apiRoot )
+			loadIndex( client, apiRoot )
 		) );
 	// Agent mode only: a site may serve a namespace its index omits, and human
 	// defaults must keep working there; agents get the clearer error instead.
@@ -1252,11 +1277,30 @@ async function getRouteSchema(
 		};
 	}
 	const routeUrl = new URL( `${ namespace }/${ route }`, apiRoot ).toString();
+	const cacheKey = `${ routeUrl }|${ client.cacheIdentity() }`;
+	const cached = refresh
+		? undefined
+		: cacheGet< RouteSchema >( 'schema', cacheKey );
+	if ( cached && typeof cached === 'object' ) {
+		return {
+			schema: cached,
+			requiresParam: false,
+			verbs,
+		};
+	}
 	const schema = await withSpinner(
 		`Introspecting ${ namespace }/${ route }`,
 		showSpinner,
 		() => introspectRoute( client, routeUrl )
 	);
+	if ( schema && typeof schema === 'object' ) {
+		cacheSet(
+			'schema',
+			cacheSite( clientSite( client, apiRoot ), apiRoot ),
+			cacheKey,
+			schema
+		);
+	}
 	return { schema, requiresParam: false, verbs };
 }
 
@@ -1319,7 +1363,7 @@ async function resolveParamIndex(
 	showSpinner: boolean
 ): Promise< number | undefined > {
 	const index = await withSpinner( 'Fetching API index', showSpinner, () =>
-		fetchIndex( client, apiRoot )
+		loadIndex( client, apiRoot )
 	);
 	return resolveRouteInfo( index, namespace, route ).paramIndex;
 }
@@ -1352,7 +1396,9 @@ async function batchPlanFor(
 	if ( ! worthIt ) {
 		return undefined;
 	}
-	const index = await fetchIndex( client, apiRoot );
+	// Fresh, not cached: a stale `maxItems`/`allow_batch` would change how
+	// the run is sent and what it prints, without ever failing.
+	const index = await loadIndex( client, apiRoot, { refresh: true } );
 	const caps = batchCapabilities( index );
 	let reason: string | undefined;
 	if ( ! caps ) {
@@ -1589,12 +1635,16 @@ async function validateVerbFields(
 	if ( ! method ) {
 		return undefined;
 	}
+	// `generate` derives synthesized fields, notices and its error recovery
+	// from this schema, so it always uses a fresh copy (see getRouteSchema).
 	const { schema } = await getRouteSchema(
 		client,
 		apiRoot,
 		namespace,
 		route,
-		showSpinner
+		showSpinner,
+		undefined,
+		verb === 'generate'
 	);
 	const endpoint = ( schema.endpoints ?? [] ).find( ( e ) =>
 		e.methods.includes( method )
@@ -1608,7 +1658,13 @@ async function validateVerbFields(
 	// the required check for every OTHER purpose (e.g. informing which
 	// fields need a synthesized value) — see the generate branch below.
 	const checkRequired = verb !== 'update' && enforceRequired;
-	validateFieldTypes( fields, endpoint?.args, checkRequired );
+	try {
+		validateFieldTypes( fields, endpoint?.args, checkRequired );
+	} catch ( error ) {
+		throw typeof error === 'object' && error
+			? routeDataError( error )
+			: error;
+	}
 	// `update` borrows create's schema, so it would false-positive on
 	// item-only args. Warnings ignore --quiet on purpose: they flag likely typos.
 	if ( agentMode() && verb !== 'update' ) {
@@ -2097,6 +2153,149 @@ function renderVerbHelpWpCli(
 	return lines.join( '\n' );
 }
 
+/** What one attempt at a command used, for {@link withCacheRecovery}. */
+interface RunState {
+	/** The REST client the attempt created (counts state-changing requests). */
+	client?: WpRestClient;
+	/** Whether the REST API root came from the lookup cache. */
+	discoveryFromCache: boolean;
+}
+
+/** REST error codes a stale cached index or schema can explain. */
+const STALE_CACHE_ERROR_CODES = new Set( [
+	'rest_no_route',
+	'rest_missing_callback_param',
+	'rest_invalid_param',
+] );
+
+/**
+ * Local errors raised from the site's route data (an unknown namespace or
+ * route, a field failing the route's schema), which stale cached data could
+ * explain — as opposed to plain user-input errors, which it couldn't.
+ */
+const routeDataErrors = new WeakSet< object >();
+
+/**
+ * Marks a local error as raised from the site's route data (see
+ * {@link routeDataErrors}).
+ * @param error The error.
+ * @return The same error.
+ */
+function routeDataError< E extends object >( error: E ): E {
+	routeDataErrors.add( error );
+	return error;
+}
+
+/**
+ * Whether a command's failure could be down to stale cached route data
+ * rather than the site itself, so a fresh attempt might go differently.
+ * @param error              What the command threw.
+ * @param discoveryFromCache Whether the REST API root came from the cache.
+ * @return True for route/namespace/schema errors (local or from the API) and,
+ *         with a cached API root, HTTP or network failures that a moved API
+ *         root could explain — never for timeouts, which would just double the
+ *         wait, nor for ordinary user errors.
+ */
+function mightBeStaleCache(
+	error: unknown,
+	discoveryFromCache: boolean
+): boolean {
+	if ( error instanceof WpApiError ) {
+		return STALE_CACHE_ERROR_CODES.has( error.code );
+	}
+	if ( typeof error === 'object' && error && routeDataErrors.has( error ) ) {
+		return true;
+	}
+	if (
+		error instanceof Error &&
+		( error.name === 'TimeoutError' || error.name === 'AbortError' )
+	) {
+		return false;
+	}
+	if ( error instanceof CliError ) {
+		// A non-JSON reply (an HTML 404, a login page) from a cached API root.
+		return discoveryFromCache && error.status !== undefined;
+	}
+	return discoveryFromCache;
+}
+
+/**
+ * Runs a command, and if it failed in a way stale cached route data could
+ * explain, drops that site's cached data and runs it once more against fresh
+ * data — so a cache can never make a command fail where a fresh run wouldn't,
+ * and the second attempt's result is exactly a fresh run's. It only retries
+ * when the first attempt changed nothing on the site and printed no notice,
+ * so nothing is repeated; otherwise it just clears the cache and rethrows.
+ * @param siteUrl The site URL the command runs against.
+ * @param run     One attempt at the command.
+ * @return The successful attempt's result.
+ */
+async function withCacheRecovery< T >(
+	siteUrl: string,
+	run: ( state: RunState ) => Promise< T >
+): Promise< T > {
+	const before = { hits: cacheHitCount(), notes: stderrNoteCount() };
+	const state: RunState = { discoveryFromCache: false };
+	try {
+		return await run( state );
+	} catch ( error ) {
+		if (
+			cacheHitCount() === before.hits ||
+			! mightBeStaleCache( error, state.discoveryFromCache )
+		) {
+			throw error;
+		}
+		cacheClear( siteUrl );
+		forgetApiRoot( siteUrl );
+		if (
+			( state.client?.possibleMutations ?? 0 ) > 0 ||
+			stderrNoteCount() !== before.notes
+		) {
+			throw error;
+		}
+		if ( state.client && isDebugOutput() ) {
+			debugLog( 'cache: retrying with fresh route data' );
+		}
+		const readsWereEnabled = isCacheEnabled();
+		setCacheEnabled( false );
+		try {
+			return await run( { discoveryFromCache: false } );
+		} finally {
+			setCacheEnabled( readsWereEnabled );
+		}
+	}
+}
+
+/**
+ * Creates the command's REST client and resolves the site's REST API root,
+ * from the lookup cache when possible.
+ * @param flags   Global CLI flags.
+ * @param siteUrl The bare site URL or hostname.
+ * @param state   The attempt's state, updated with the client and discovery source.
+ * @return The client and API root.
+ */
+async function connect(
+	flags: GlobalFlags,
+	siteUrl: string,
+	state: RunState
+): Promise< { client: WpRestClient; apiRoot: string } > {
+	const client = bindClientSite(
+		new WpRestClient( buildAuth( flags, siteUrl ), flags.debug ),
+		siteUrl
+	);
+	state.client = client;
+	const { apiRoot, fromCache } = await withSpinner(
+		'Discovering REST API',
+		! flags.quiet,
+		() => resolveApiRootCached( siteUrl, flags.debug )
+	);
+	state.discoveryFromCache = fromCache;
+	return { client, apiRoot };
+}
+
+/** Routes whose changes (activating a plugin or theme) change the site's routes. */
+const ROUTE_CHANGING_ROUTES = /^(plugins|themes)(\/|$)/;
+
 /**
  * Executes a parsed command against the REST API: discovers the API root,
  * then dispatches on `parsed.mode` to list namespaces/routes, introspect a
@@ -2111,19 +2310,46 @@ export async function runRestCommand(
 	flags: GlobalFlags,
 	siteUrl: string
 ): Promise< { output: string; exitCode: number } > {
-	const client = new WpRestClient( buildAuth( flags, siteUrl ), flags.debug );
+	let lastState: RunState | undefined;
+	try {
+		return await withCacheRecovery( siteUrl, ( state ) => {
+			lastState = state;
+			return runRestCommandOnce( parsed, flags, siteUrl, state );
+		} );
+	} finally {
+		// Activating/installing a plugin or theme changes the site's routes.
+		if (
+			parsed.mode === 'verb' &&
+			parsed.namespace === 'wp/v2' &&
+			ROUTE_CHANGING_ROUTES.test( parsed.route ) &&
+			( lastState?.client?.possibleMutations ?? 0 ) > 0
+		) {
+			cacheClear( siteUrl );
+		}
+	}
+}
 
-	const apiRoot = await withSpinner(
-		'Discovering REST API',
-		! flags.quiet,
-		() => resolveApiRoot( siteUrl, flags.debug )
-	);
+/**
+ * One attempt at {@link runRestCommand}.
+ * @param parsed  The parsed command.
+ * @param flags   Global CLI flags.
+ * @param siteUrl The bare site URL or hostname to run the command against.
+ * @param state   This attempt's state (see {@link withCacheRecovery}).
+ * @return The command's rendered output and exit code.
+ */
+async function runRestCommandOnce(
+	parsed: ParsedCommand,
+	flags: GlobalFlags,
+	siteUrl: string,
+	state: RunState
+): Promise< { output: string; exitCode: number } > {
+	const { client, apiRoot } = await connect( flags, siteUrl, state );
 
 	if ( parsed.mode === 'namespaces' ) {
 		const index = await withSpinner(
 			'Fetching API index',
 			! flags.quiet,
-			() => fetchIndex( client, apiRoot )
+			() => loadIndex( client, apiRoot )
 		);
 		const note = isApplicationPasswordsSupported( index )
 			? pc.dim( '\nApplication Passwords are supported on this site.' )
@@ -2161,7 +2387,7 @@ export async function runRestCommand(
 		const index = await withSpinner(
 			'Fetching API index',
 			! flags.quiet,
-			() => fetchIndex( client, apiRoot )
+			() => loadIndex( client, apiRoot )
 		);
 		assertNamespace( index, parsed.namespace );
 		const children = routeChildren( index, parsed.namespace, '' );
@@ -2195,7 +2421,7 @@ export async function runRestCommand(
 		const index = await withSpinner(
 			'Fetching API index',
 			! flags.quiet,
-			() => fetchIndex( client, apiRoot )
+			() => loadIndex( client, apiRoot )
 		);
 		const children = routeChildren( index, parsed.namespace, parsed.route );
 		if (
@@ -2262,10 +2488,12 @@ export async function runRestCommand(
 			return { output, exitCode: 0 };
 		}
 		if ( ! isRealRoute( index, parsed.namespace, parsed.route ) ) {
-			throw new CliError(
-				`No such route "${ parsed.namespace }/${ displayRoute(
-					parsed.route
-				) }". Run "wrapido ${ parsed.namespace }" to list routes.`
+			throw routeDataError(
+				new CliError(
+					`No such route "${ parsed.namespace }/${ displayRoute(
+						parsed.route
+					) }". Run "wrapido ${ parsed.namespace }" to list routes.`
+				)
 			);
 		}
 		const { schema, requiresParam, paramName, verbs } =
@@ -2655,12 +2883,19 @@ export async function runRestCommand(
 							bodyOverride: resolveBodyOverride( flags.body ),
 							responseFields: flags.fields,
 						} ),
-					finish: async ( response ) => {
-						const followed = await followCreatedLocation(
+					// Each created item's Location is fetched for every item of
+					// a batch at once (a few at a time), then any warning is
+					// printed item by item in order, exactly as before.
+					prefetch: ( response ) =>
+						fetchCreatedLocation(
 							client,
 							apiRoot,
 							response,
 							flags
+						),
+					finish: async ( response, _i, prefetched ) => {
+						const followed = settleFollowedLocation(
+							prefetched as FollowedLocation
 						);
 						return followed ? followed.body : response.body;
 					},
@@ -2828,7 +3063,7 @@ export async function runRestCommand(
 		context: flags.context,
 		fields: requestFields,
 		bodyOverride: resolveBodyOverride( flags.body ),
-		responseFields: flags.fields,
+		responseFields: flags.fields ?? idOnlyResponseFields( parsed, flags ),
 	} );
 
 	if (
@@ -2945,6 +3180,32 @@ export async function runRestCommand(
 }
 
 /**
+ * For a `list` whose output only ever reads each item's `id` (`--format=ids`)
+ * or the item count (`--format=count`), asks the API for just the `id` field
+ * (`_fields=id`): the output is identical, but a page of full posts can be
+ * hundreds of kilobytes where the ids are a few bytes. Not for slug-keyed
+ * routes (`_fields` would drop their keys), nor when `--fields`/`--field` is
+ * given (those already pick the fields), nor when the user passed their own
+ * `_fields` query arg.
+ * @param parsed The parsed command.
+ * @param flags  Global CLI flags.
+ * @return `'id'`, or undefined to request every field as usual.
+ */
+function idOnlyResponseFields(
+	parsed: ParsedCommand,
+	flags: GlobalFlags
+): string | undefined {
+	return parsed.mode === 'verb' &&
+		parsed.verb === 'list' &&
+		( flags.format === 'ids' || flags.format === 'count' ) &&
+		! flags.field &&
+		! ( '_fields' in parsed.fields ) &&
+		! isKeyedRoute( parsed.route )
+		? 'id'
+		: undefined;
+}
+
+/**
  * Read-only help lookups, mirroring `wrapido help <command>...`: shows routes for a
  * namespace, a route's full schema, or (given a verb) just that verb's calling
  * convention and matching argument schema — never performs the verb's request.
@@ -2962,18 +3223,34 @@ export async function runHelpCommand(
 	siteUrl: string,
 	style: HelpStyle = 'usage'
 ): Promise< { output: string; exitCode: number } > {
-	const client = new WpRestClient( buildAuth( flags, siteUrl ), flags.debug );
-	const apiRoot = await withSpinner(
-		'Discovering REST API',
-		! flags.quiet,
-		() => resolveApiRoot( siteUrl, flags.debug )
+	return withCacheRecovery( siteUrl, ( state ) =>
+		runHelpCommandOnce( parsed, flags, siteUrl, style, state )
 	);
+}
+
+/**
+ * One attempt at {@link runHelpCommand}.
+ * @param parsed  The parsed help request.
+ * @param flags   Global CLI flags.
+ * @param siteUrl The bare site URL or hostname to run the lookup against.
+ * @param style   Which help page to render (see {@link runHelpCommand}).
+ * @param state   This attempt's state (see {@link withCacheRecovery}).
+ * @return The rendered help output and exit code.
+ */
+async function runHelpCommandOnce(
+	parsed: ParsedHelp,
+	flags: GlobalFlags,
+	siteUrl: string,
+	style: HelpStyle,
+	state: RunState
+): Promise< { output: string; exitCode: number } > {
+	const { client, apiRoot } = await connect( flags, siteUrl, state );
 
 	if ( parsed.mode === 'namespace' ) {
 		const index = await withSpinner(
 			'Fetching API index',
 			! flags.quiet,
-			() => fetchIndex( client, apiRoot )
+			() => loadIndex( client, apiRoot )
 		);
 		assertNamespace( index, parsed.namespace );
 		const children = routeChildren( index, parsed.namespace, '' );
@@ -3025,7 +3302,7 @@ export async function runHelpCommand(
 		const index = await withSpinner(
 			'Fetching API index',
 			! flags.quiet,
-			() => fetchIndex( client, apiRoot )
+			() => loadIndex( client, apiRoot )
 		);
 		const children = routeChildren( index, parsed.namespace, parsed.route );
 		if (

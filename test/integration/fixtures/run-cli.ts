@@ -58,7 +58,19 @@ const AGENT_ENV_SCRUB: Record< string, undefined > = Object.fromEntries(
  * any OS. Removed after the importing test file's tests finish.
  */
 const defaultConfigDir = mkdtempSync( join( tmpdir(), 'wrapido-it-config-' ) );
-afterAll( () => rmSync( defaultConfigDir, { recursive: true, force: true } ) );
+
+/**
+ * Parent of the per-spawn lookup-cache directories (see `runCli`). Each spawn
+ * gets its own fresh cache so a cached index can't leak between tests that
+ * change the fixture (e.g. `setBatchBehavior`) while sharing one config
+ * directory; a test that wants caching across calls passes its own
+ * `WRAPIDO_CACHE_DIR`.
+ */
+const cacheParentDir = mkdtempSync( join( tmpdir(), 'wrapido-it-cache-' ) );
+afterAll( () => {
+	rmSync( defaultConfigDir, { recursive: true, force: true } );
+	rmSync( cacheParentDir, { recursive: true, force: true } );
+} );
 
 /**
  * Spawns the built CLI as a child process.
@@ -78,6 +90,7 @@ export function runCli( args: string[], options: RunCliOptions = {} ) {
 		env: {
 			...AGENT_ENV_SCRUB,
 			WRAPIDO_CONFIG_DIR: defaultConfigDir,
+			WRAPIDO_CACHE_DIR: mkdtempSync( join( cacheParentDir, 'run-' ) ),
 			...options.env,
 		},
 	} );

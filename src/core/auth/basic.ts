@@ -27,4 +27,9 @@ export class BasicAuthProvider implements AuthProvider {
 		).toString( 'base64' );
 		return { Authorization: `Basic ${ token }` };
 	}
+
+	/** @return The username these credentials are for, as a cache identity. */
+	cacheIdentity(): string {
+		return `basic:${ this.username }`;
+	}
 }
