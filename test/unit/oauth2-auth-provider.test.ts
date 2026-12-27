@@ -52,6 +52,19 @@ describe( 'OAuth2AuthProvider', () => {
 			Authorization: 'Bearer abc123',
 		} );
 	} );
+
+	it( 'derives a stable cache identity that never contains the token', () => {
+		const token = 'secret-token-value-1234567890';
+		const identity = new OAuth2AuthProvider( token ).cacheIdentity();
+		expect( identity ).toMatch( /^oauth2:[0-9a-f]{32}$/ );
+		expect( identity ).not.toContain( token );
+		expect( new OAuth2AuthProvider( token ).cacheIdentity() ).toBe(
+			identity
+		);
+		expect(
+			new OAuth2AuthProvider( 'another-token' ).cacheIdentity()
+		).not.toBe( identity );
+	} );
 } );
 
 describe( 'isOAuth2Supported / getOAuth2Endpoints', () => {

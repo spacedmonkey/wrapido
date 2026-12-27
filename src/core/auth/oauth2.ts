@@ -1,7 +1,7 @@
 /**
  * External dependencies
  */
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes, scryptSync } from 'node:crypto';
 import http from 'node:http';
 
 /**
@@ -55,12 +55,25 @@ export class OAuth2AuthProvider implements AuthProvider {
 		return { Authorization: `Bearer ${ this.accessToken }` };
 	}
 
-	/** @return A digest of the token (never the token itself), as a cache identity. */
+	/** Memoized result of `cacheIdentity()`. */
+	private identity?: string;
+
+	/**
+	 * Derives the cache identity with scrypt rather than a fast hash, since
+	 * it comes from a credential and ends up in on-disk cache keys. A low
+	 * cost (N=1024, about 1ms) is enough: an access token is high-entropy,
+	 * this only has to stop the digest being a cheap brute-force target.
+	 *
+	 * @return A digest of the token (never the token itself), as a cache identity.
+	 */
 	cacheIdentity(): string {
-		return `oauth2:${ createHash( 'sha256' )
-			.update( this.accessToken )
-			.digest( 'hex' )
-			.slice( 0, 16 ) }`;
+		this.identity ??= `oauth2:${ scryptSync(
+			this.accessToken,
+			'wrapido-cache-identity',
+			16,
+			{ N: 1024 }
+		).toString( 'hex' ) }`;
+		return this.identity;
 	}
 }
 
