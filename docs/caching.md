@@ -45,9 +45,11 @@ wrapido --url=https://example.com cache clear   # the same, via --url
 You shouldn't normally need to clear the cache by hand.
 
 -   Entries expire after 24 hours.
--   If a command fails in a way stale route data could explain, `wrapido` drops that site's cache and runs the command once more against fresh data. Stale route data includes an unknown route or namespace, a local argument-validation error, or a `rest_no_route`, `rest_invalid_param` or `rest_missing_callback_param` response. The retry only happens when the failed attempt changed nothing on the site and printed nothing yet. Otherwise the error is shown and the cache is cleared for next time. Either way, a cache never makes a command fail where a fresh run would succeed.
--   `generate` always fetches the route's schema fresh, because it builds values for required fields from it.
+-   If a command fails in a way stale route data could explain, `wrapido` drops that site's cache and runs the command once more against fresh data. That covers an unknown route or namespace, a field failing the route's schema, a `rest_no_route`, `rest_invalid_param` or `rest_missing_callback_param` response, or a cached API root that stopped answering. The retry only happens when the failed attempt sent nothing that could have changed the site and printed nothing yet. Otherwise the error is shown and the cache is cleared for next time. Ordinary errors, such as an id that doesn't exist, are left alone.
+-   `generate` always fetches the route's schema fresh, because it builds values for required fields from it. Runs that might batch (`generate`, several ids) also read the index fresh, for the site's current `/batch/v1` limits.
 -   Creating, updating or deleting through `wp/v2/plugins` or `wp/v2/themes` (installing or activating plugins and themes changes the site's routes) clears that site's cache.
 -   `wrapido auth … login` and `add` cache the site's index for the new credential, so your first command after logging in is already fast. `--skip-verify` skips this, since it makes no requests. `wrapido auth … remove` clears the site's cache.
 
-Changed a site's plugins outside `wrapido`, for example in wp-admin, and want the new routes straight away? Run `wrapido cache clear <url>`, or pass `--no-cache` once.
+Output that only lists route data (`wrapido`, `wrapido <namespace>`, help pages) can show routes up to 24 hours old if the site changed since they were cached. Changed a site's plugins outside `wrapido`, for example in wp-admin, and want the new routes straight away? Run `wrapido cache clear <url>`, or pass `--no-cache` once.
+
+`cache` is a reserved first word, like `config` and `auth`: a site namespace literally named `cache` can't be addressed as `wrapido cache …`.
