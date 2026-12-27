@@ -153,6 +153,16 @@ export function responseFromEnvelope< T = unknown >(
 /** HTTP methods that never change anything on the site. */
 const SAFE_METHODS = [ 'GET', 'HEAD', 'OPTIONS' ];
 
+/**
+ * REST error codes WordPress returns before it runs an endpoint's callback
+ * (route matching and argument validation), so the request changed nothing.
+ */
+const NOTHING_RAN_CODES = [
+	'rest_no_route',
+	'rest_missing_callback_param',
+	'rest_invalid_param',
+];
+
 /** Thin `fetch` wrapper that attaches auth headers and turns non-2xx responses into a `WpApiError`. */
 export class WpRestClient {
 	/**
@@ -187,15 +197,17 @@ export class WpRestClient {
 
 	/**
 	 * How many state-changing requests (anything but GET/HEAD/OPTIONS) this
-	 * client has completed successfully, or that were sent outside it (see
+	 * client has sent that may have changed something on the site — every one
+	 * that was sent, unless WordPress rejected it before running anything
+	 * (see {@link NOTHING_RAN_CODES}) — plus any sent outside it (see
 	 * {@link markMutation}). Once non-zero, re-running the command could
 	 * repeat a change, so cache recovery won't (see `commands/rest.ts`).
 	 */
-	successfulMutations = 0;
+	possibleMutations = 0;
 
 	/** Records a state-changing request sent outside {@link request} (e.g. a streamed upload). */
 	markMutation(): void {
-		this.successfulMutations++;
+		this.possibleMutations++;
 	}
 
 	/**
@@ -209,11 +221,25 @@ export class WpRestClient {
 		url: string,
 		options: RequestOptions = {}
 	): Promise< WpResponse< T > > {
-		const response = await this.send< T >( url, options );
-		if ( ! SAFE_METHODS.includes( options.method ?? 'GET' ) ) {
-			this.successfulMutations++;
+		if ( SAFE_METHODS.includes( options.method ?? 'GET' ) ) {
+			return this.send< T >( url, options );
 		}
-		return response;
+		try {
+			const response = await this.send< T >( url, options );
+			this.possibleMutations++;
+			return response;
+		} catch ( error ) {
+			// A dropped connection, timeout or 5xx may have come after the
+			// change was made; only WordPress's own up-front rejections are
+			// known to have run nothing.
+			if (
+				! ( error instanceof WpApiError ) ||
+				! NOTHING_RAN_CODES.includes( error.code )
+			) {
+				this.possibleMutations++;
+			}
+			throw error;
+		}
 	}
 
 	/**

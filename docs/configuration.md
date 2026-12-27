@@ -41,6 +41,7 @@ timeout: 30000 # --timeout, in milliseconds
 use-auth: application-passwords # --use-auth: env | none | application-passwords | oauth2
 color: true # false is the same as --no-color
 pager: true # false is the same as --no-pager
+cache: true # false is the same as --no-cache (see Caching)
 quiet: false # --quiet
 debug: false # --debug
 ```
@@ -58,6 +59,7 @@ Every key is optional; omit the ones you don't need.
 | `--use-auth`                                | `use-auth`     | —                                                                                                | yes                                |
 | `--no-color`                                | `color: false` | —                                                                                                | yes                                |
 | `--no-pager`                                | `pager: false` | `WRAPIDO_PAGER`, `PAGER` (which pager to run, not whether — see [Paging output](#paging-output)) | yes                                |
+| `--no-cache`                                | `cache: false` | `WRAPIDO_CACHE_DIR` (where the [lookup cache](caching.md) lives, not whether)                    | yes                                |
 | `--quiet`                                   | `quiet`        | —                                                                                                | yes                                |
 | `--debug`                                   | `debug`        | —                                                                                                | yes                                |
 | `--username`                                | —              | `WP_USERNAME`                                                                                    | no — needs a password to be useful |

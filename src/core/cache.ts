@@ -3,6 +3,7 @@
  */
 import { createHash } from 'node:crypto';
 import {
+	chmodSync,
 	mkdirSync,
 	readdirSync,
 	readFileSync,
@@ -159,7 +160,7 @@ function readEntry( file: string ): CacheEntry | undefined {
 		entry = JSON.parse( readFileSync( file, 'utf8' ) ) as CacheEntry;
 	} catch ( error ) {
 		if ( ( error as NodeJS.ErrnoException ).code !== 'ENOENT' ) {
-			rmSync( file, { force: true } );
+			removeQuietly( file );
 		}
 		return undefined;
 	}
@@ -170,10 +171,37 @@ function readEntry( file: string ): CacheEntry | undefined {
 		Date.now() - entry.storedAt > CACHE_TTL_MS ||
 		Date.now() < entry.storedAt
 	) {
-		rmSync( file, { force: true } );
+		removeQuietly( file );
 		return undefined;
 	}
 	return entry;
+}
+
+/**
+ * Deletes a file, ignoring any failure (a locked or already-removed entry is
+ * just skipped).
+ * @param file The file path.
+ */
+function removeQuietly( file: string ): void {
+	try {
+		rmSync( file, { force: true } );
+	} catch {}
+}
+
+/**
+ * The form of a site URL stored in the cache: normalized, and without any
+ * userinfo, query string or fragment (which could carry a secret).
+ * @param  url The site URL.
+ * @return The cleaned URL.
+ * @throws {Error} If `url` isn't a valid URL (a `CliError`).
+ */
+export function cacheSiteUrl( url: string ): string {
+	const parsed = new URL( normalizeSiteUrl( url ) );
+	parsed.username = '';
+	parsed.password = '';
+	parsed.search = '';
+	parsed.hash = '';
+	return parsed.toString().replace( /\/$/, '' );
 }
 
 /**
@@ -223,19 +251,28 @@ export function cacheSet(
 	try {
 		const dir = cacheDir();
 		mkdirSync( dir, { recursive: true, mode: 0o700 } );
+		// mkdir's mode only applies to a directory it creates.
+		try {
+			chmodSync( dir, 0o700 );
+		} catch {}
 		const file = entryPath( kind, key );
 		const entry: CacheEntry = {
 			v: FORMAT_VERSION,
 			kind,
-			siteUrl: site.siteUrl,
+			siteUrl: safeSiteUrl( site.siteUrl ) ?? site.apiRoot,
 			apiRoot: site.apiRoot,
 			key,
 			storedAt: Date.now(),
 			value,
 		};
 		const temp = `${ file }.${ process.pid }.${ Date.now() }.tmp`;
-		writeFileSync( temp, JSON.stringify( entry ), { mode: 0o600 } );
-		renameSync( temp, file );
+		try {
+			writeFileSync( temp, JSON.stringify( entry ), { mode: 0o600 } );
+			renameSync( temp, file );
+		} catch ( error ) {
+			rmSync( temp, { force: true } );
+			throw error;
+		}
 		log( `write ${ kind } ${ key.split( '|' )[ 0 ] }` );
 	} catch ( error ) {
 		log(
@@ -268,6 +305,19 @@ export function cacheDelete( kind: CacheKind, key: string ): void {
 function safeNormalize( url: string ): string | undefined {
 	try {
 		return normalizeSiteUrl( url );
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * {@link cacheSiteUrl}, returning undefined for an invalid URL instead of throwing.
+ * @param url The site URL.
+ * @return The cleaned URL, or undefined.
+ */
+function safeSiteUrl( url: string ): string | undefined {
+	try {
+		return cacheSiteUrl( url );
 	} catch {
 		return undefined;
 	}
@@ -324,24 +374,27 @@ function allEntries(): Array< {
  * @return How many entries were removed.
  */
 export function cacheClear( url?: string ): number {
-	const target = url === undefined ? undefined : safeNormalize( url );
-	if ( url !== undefined && target === undefined ) {
+	const targetSite = url === undefined ? undefined : safeSiteUrl( url );
+	const targetRoot = url === undefined ? undefined : safeNormalize( url );
+	if ( url !== undefined && targetRoot === undefined ) {
 		// Not a URL any entry could have been stored under.
 		return 0;
 	}
 	let removed = 0;
 	for ( const { file, entry } of allEntries() ) {
 		if (
-			target !== undefined &&
-			safeNormalize( entry.siteUrl ) !== target &&
-			safeNormalize( entry.apiRoot ) !== target
+			url !== undefined &&
+			safeSiteUrl( entry.siteUrl ) !== targetSite &&
+			safeNormalize( entry.apiRoot ) !== targetRoot
 		) {
 			continue;
 		}
 		try {
 			rmSync( file, { force: true } );
 			removed++;
-		} catch {}
+		} catch {
+			// Locked or already gone: nothing more to do.
+		}
 	}
 	if ( removed ) {
 		log( `cleared ${ removed } entr${ removed === 1 ? 'y' : 'ies' }` );

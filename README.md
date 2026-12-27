@@ -52,6 +52,7 @@ wrapido <namespace> <route> create      [--field=value...] [--body=<json>]
 wrapido <namespace> <route> update <id> [--field=value...] [--body=<json>]
 wrapido <namespace> <route> delete <id> [--force]
 wrapido version                                                 # print the installed wrapido version (--format=json|yaml for structured output)
+wrapido cache list|clear [<url>]                                # show or clear the 24-hour lookup cache (REST API root, index, route schemas)
 ```
 
 > **TLS:** HTTPS certificates are never verified, so self-signed/expired certs on local or staging sites just work. Avoid real credentials on untrusted networks.
@@ -74,6 +75,7 @@ wrapido version                                                 # print the inst
 | `--timeout=<ms>`                                      | `timeout`      | Timeout for every HTTP request; when given it replaces all the defaults below. Defaults: 20000 (20 s) for API calls, 8000 for site discovery and `wrapido auth` calls, and 300000 (5 min) for file uploads/downloads, where it is an idle timeout that resets whenever data moves.                                                                                |
 | `--no-color`                                          | `color: false` | Disable colored output.                                                                                                                                                                                                                                                                                                                                           |
 | `--truncate-length=<n>`                               | —              | Max characters a table cell shows before truncating; default 50. `0` shows full values. Per-invocation only.                                                                                                                                                                                                                                                      |
+| `--no-cache`                                          | `cache: false` | Don't read the site's REST API root, index or route schemas from the [lookup cache](https://spacedmonkey.github.io/wrapido/caching/) (still refreshed in it).                                                                                                                                                                                                     |
 | `--quiet`                                             | `quiet`        | Suppress spinners.                                                                                                                                                                                                                                                                                                                                                |
 | `--debug`                                             | `debug`        | Print a stack trace on unexpected (non-API) errors, and log every HTTP request/response to stderr (with the `Authorization` header redacted) plus the config files loaded.                                                                                                                                                                                        |
 | `-h`, `--help`                                        | —              | Show help for the given namespace/route/verb, or the top-level help.                                                                                                                                                                                                                                                                                              |
@@ -167,6 +169,9 @@ wrapido auth application-passwords login https://example.com
 wrapido auth application-passwords list
 wrapido auth application-passwords remove --all   # if a machine/config is ever compromised
 wrapido config rotate-key   # re-encrypt the local store under a fresh key
+
+# Route lookups are cached for 24 hours; refresh after changing plugins outside wrapido
+wrapido cache clear https://example.com
 ```
 
 See [Uploading files](https://spacedmonkey.github.io/wrapido/uploading-files/) for batches, URL imports and other endpoints.

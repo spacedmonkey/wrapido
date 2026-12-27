@@ -6,8 +6,7 @@ import { prependHTTPS } from '@wordpress/url';
 /**
  * Internal dependencies
  */
-import { normalizeSiteUrl } from '../config.js';
-import { cacheDelete, cacheGet, cacheSet } from './cache.js';
+import { cacheDelete, cacheGet, cacheSet, cacheSiteUrl } from './cache.js';
 import { debugLog } from './debug.js';
 import { CliError } from './errors.js';
 import { timedFetch } from './timeout.js';
@@ -95,7 +94,7 @@ async function probe( url: string, debug: boolean ): Promise< boolean > {
  */
 function discoveryKey( siteUrl: string ): string | undefined {
 	try {
-		return normalizeSiteUrl( siteUrl.trim() );
+		return cacheSiteUrl( siteUrl.trim() );
 	} catch {
 		return undefined;
 	}

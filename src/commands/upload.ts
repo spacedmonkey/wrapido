@@ -247,6 +247,9 @@ export async function runUploadCommand(
 	 */
 	async function send( files: PreparedFile[] ): Promise< unknown > {
 		const headers = await client.authHeaders();
+		// Streamed outside client.request(): count it, so a later failure is
+		// never retried (it would upload the file twice).
+		client.markMutation();
 		try {
 			const response = await uploadMultipart( {
 				url: opts.url,

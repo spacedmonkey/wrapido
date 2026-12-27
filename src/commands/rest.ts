@@ -1212,10 +1212,12 @@ function printVerbHelp(
  */
 function assertNamespace( index: IndexResponse, namespace: string ): void {
 	if ( ! index.namespaces.includes( namespace ) ) {
-		throw new CliError(
-			`No such namespace "${ namespace }". Available: ${ index.namespaces.join(
-				', '
-			) }.`
+		throw routeDataError(
+			new CliError(
+				`No such namespace "${ namespace }". Available: ${ index.namespaces.join(
+					', '
+				) }.`
+			)
 		);
 	}
 }
@@ -1394,7 +1396,9 @@ async function batchPlanFor(
 	if ( ! worthIt ) {
 		return undefined;
 	}
-	const index = await loadIndex( client, apiRoot );
+	// Fresh, not cached: a stale `maxItems`/`allow_batch` would change how
+	// the run is sent and what it prints, without ever failing.
+	const index = await loadIndex( client, apiRoot, { refresh: true } );
 	const caps = batchCapabilities( index );
 	let reason: string | undefined;
 	if ( ! caps ) {
@@ -1654,7 +1658,13 @@ async function validateVerbFields(
 	// the required check for every OTHER purpose (e.g. informing which
 	// fields need a synthesized value) — see the generate branch below.
 	const checkRequired = verb !== 'update' && enforceRequired;
-	validateFieldTypes( fields, endpoint?.args, checkRequired );
+	try {
+		validateFieldTypes( fields, endpoint?.args, checkRequired );
+	} catch ( error ) {
+		throw typeof error === 'object' && error
+			? routeDataError( error )
+			: error;
+	}
 	// `update` borrows create's schema, so it would false-positive on
 	// item-only args. Warnings ignore --quiet on purpose: they flag likely typos.
 	if ( agentMode() && verb !== 'update' ) {
@@ -2159,24 +2169,41 @@ const STALE_CACHE_ERROR_CODES = new Set( [
 ] );
 
 /**
+ * Local errors raised from the site's route data (an unknown namespace or
+ * route, a field failing the route's schema), which stale cached data could
+ * explain — as opposed to plain user-input errors, which it couldn't.
+ */
+const routeDataErrors = new WeakSet< object >();
+
+/**
+ * Marks a local error as raised from the site's route data (see
+ * {@link routeDataErrors}).
+ * @param error The error.
+ * @return The same error.
+ */
+function routeDataError< E extends object >( error: E ): E {
+	routeDataErrors.add( error );
+	return error;
+}
+
+/**
  * Whether a command's failure could be down to stale cached route data
  * rather than the site itself, so a fresh attempt might go differently.
  * @param error              What the command threw.
  * @param discoveryFromCache Whether the REST API root came from the cache.
- * @return True for local route/validation errors, route-not-found and
- *         parameter errors from the API, and (with a cached API root) network
- *         failures — never for timeouts, which would just double the wait.
+ * @return True for route/namespace/schema errors (local or from the API) and,
+ *         with a cached API root, HTTP or network failures that a moved API
+ *         root could explain — never for timeouts, which would just double the
+ *         wait, nor for ordinary user errors.
  */
 function mightBeStaleCache(
 	error: unknown,
 	discoveryFromCache: boolean
 ): boolean {
 	if ( error instanceof WpApiError ) {
-		return (
-			STALE_CACHE_ERROR_CODES.has( error.code ) || error.status === 404
-		);
+		return STALE_CACHE_ERROR_CODES.has( error.code );
 	}
-	if ( error instanceof CliError ) {
+	if ( typeof error === 'object' && error && routeDataErrors.has( error ) ) {
 		return true;
 	}
 	if (
@@ -2184,6 +2211,10 @@ function mightBeStaleCache(
 		( error.name === 'TimeoutError' || error.name === 'AbortError' )
 	) {
 		return false;
+	}
+	if ( error instanceof CliError ) {
+		// A non-JSON reply (an HTML 404, a login page) from a cached API root.
+		return discoveryFromCache && error.status !== undefined;
 	}
 	return discoveryFromCache;
 }
@@ -2217,7 +2248,7 @@ async function withCacheRecovery< T >(
 		cacheClear( siteUrl );
 		forgetApiRoot( siteUrl );
 		if (
-			( state.client?.successfulMutations ?? 0 ) > 0 ||
+			( state.client?.possibleMutations ?? 0 ) > 0 ||
 			stderrNoteCount() !== before.notes
 		) {
 			throw error;
@@ -2291,7 +2322,7 @@ export async function runRestCommand(
 			parsed.mode === 'verb' &&
 			parsed.namespace === 'wp/v2' &&
 			ROUTE_CHANGING_ROUTES.test( parsed.route ) &&
-			( lastState?.client?.successfulMutations ?? 0 ) > 0
+			( lastState?.client?.possibleMutations ?? 0 ) > 0
 		) {
 			cacheClear( siteUrl );
 		}
@@ -2457,10 +2488,12 @@ async function runRestCommandOnce(
 			return { output, exitCode: 0 };
 		}
 		if ( ! isRealRoute( index, parsed.namespace, parsed.route ) ) {
-			throw new CliError(
-				`No such route "${ parsed.namespace }/${ displayRoute(
-					parsed.route
-				) }". Run "wrapido ${ parsed.namespace }" to list routes.`
+			throw routeDataError(
+				new CliError(
+					`No such route "${ parsed.namespace }/${ displayRoute(
+						parsed.route
+					) }". Run "wrapido ${ parsed.namespace }" to list routes.`
+				)
 			);
 		}
 		const { schema, requiresParam, paramName, verbs } =

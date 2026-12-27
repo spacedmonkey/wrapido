@@ -1,8 +1,7 @@
 /**
  * Internal dependencies
  */
-import { normalizeSiteUrl } from '../config.js';
-import { cacheGet, cacheSet, type CacheSite } from './cache.js';
+import { cacheGet, cacheSet, cacheSiteUrl, type CacheSite } from './cache.js';
 import type { WpRestClient } from './client.js';
 import { CliError } from './errors.js';
 import type { IndexResponse, Verb } from '../types.js';
@@ -49,7 +48,7 @@ const indexCache = new WeakMap<
 export function cacheSite( siteUrl: string, apiRoot: string ): CacheSite {
 	let normalized = apiRoot;
 	try {
-		normalized = normalizeSiteUrl( siteUrl.trim() );
+		normalized = cacheSiteUrl( siteUrl.trim() );
 	} catch {
 		// Keep the API root: the entry is still clearable by it.
 	}

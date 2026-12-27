@@ -17,8 +17,10 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
  */
 import { runCli } from './fixtures/run-cli.js';
 import {
+	getBatchSizes,
 	getRequestLog,
 	resetRequestLog,
+	setBatchBehavior,
 	setCacheFixture,
 	startFixture,
 	type Fixture,
@@ -47,6 +49,7 @@ beforeEach( () => {
 	cacheDir = join( configDir, 'cache' );
 	dirs.push( configDir );
 	setCacheFixture();
+	setBatchBehavior();
 	resetRequestLog();
 } );
 
@@ -288,6 +291,60 @@ describe( 'lookup cache', () => {
 		);
 		expect( result.exitCode ).toBe( 0 );
 		expect( result.stderr ).toContain( '--title not supplied' );
+	} );
+
+	it( "doesn't retry or clear the cache for an ordinary not-found item", async () => {
+		await run( [ 'wp/v2', 'widgets', 'list' ] );
+		const missing = await runLogged( [
+			'wp/v2',
+			'widgets',
+			'get',
+			'999999',
+		] );
+		expect( missing.result.exitCode ).toBe( 1 );
+		expect( missing.requests ).toEqual( [
+			'GET /wp-json/wp/v2/widgets/999999?context=view',
+		] );
+		expect( cacheFiles().length ).toBeGreaterThan( 0 );
+	} );
+
+	it( 'plans batches from a fresh index, so a changed batch limit is honoured', async () => {
+		setBatchBehavior( { maxItems: 3 } );
+		await run( [ 'wp/v2', 'widgets', 'list' ] );
+		setBatchBehavior( { maxItems: 10 } );
+		const result = await run( [
+			'wp/v2',
+			'widgets',
+			'generate',
+			'--count=6',
+		] );
+		expect( result.exitCode ).toBe( 0 );
+		expect( getBatchSizes() ).toEqual( [ 5 ] );
+	} );
+
+	it( 'stores no query string or credentials from the site URL', async () => {
+		const result = await runCli(
+			[
+				'wp/v2',
+				'widgets',
+				'list',
+				`--url=${ fixture.baseUrl }/?secret=cache-secret-query`,
+				'--quiet',
+			],
+			{
+				env: {
+					WRAPIDO_CONFIG_DIR: configDir,
+					WRAPIDO_CACHE_DIR: cacheDir,
+				},
+			}
+		);
+		expect( result.exitCode ).toBe( 0 );
+		expect( cacheFiles().length ).toBeGreaterThan( 0 );
+		for ( const file of cacheFiles() ) {
+			expect(
+				readFileSync( join( cacheDir, file ), 'utf8' )
+			).not.toContain( 'cache-secret-query' );
+		}
 	} );
 
 	it( 'writes no username or password into the cache', async () => {
