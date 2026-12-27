@@ -430,6 +430,81 @@ export function getBatchSizes(): number[] {
 }
 
 /**
+ * Marks the fixture's own internal batch sub-requests, so the request log and
+ * injected latency only see what the CLI itself sent.
+ */
+const BATCH_ITEM_HEADER = 'x-fixture-batch-item';
+
+/** One request the CLI sent, as recorded by the fixture. */
+export interface LoggedRequest {
+	method: string;
+	path: string;
+	search: string;
+}
+
+const requestLog: LoggedRequest[] = [];
+
+/** @return Every request the CLI has sent since the last {@link resetRequestLog}. */
+export function getRequestLog(): LoggedRequest[] {
+	return [ ...requestLog ];
+}
+
+/** Forgets every logged request. */
+export function resetRequestLog(): void {
+	requestLog.length = 0;
+}
+
+/** Artificial delay added to every response, to model a real site's latency. */
+let latencyMs = 0;
+
+/**
+ * Delays every response by `ms`, e.g. for benchmarking (`scripts/perf`).
+ * @param ms The delay in milliseconds (0 to turn it off).
+ */
+export function setLatency( ms: number ): void {
+	latencyMs = ms;
+}
+
+/**
+ * Optional fixture changes for exercising the lookup cache against a site
+ * whose routes change after they were cached.
+ */
+const cacheFixtureState = { lateRoute: false, requireTitle: false };
+
+/**
+ * Configures the cache-test route `wp/v2/late-route`. Call with no arguments
+ * to restore the defaults (route absent, nothing required).
+ * @param options              What to change.
+ * @param options.lateRoute    Whether the index lists the route (and it answers).
+ * @param options.requireTitle Whether its POST requires `title`.
+ */
+export function setCacheFixture(
+	options: { lateRoute?: boolean; requireTitle?: boolean } = {}
+): void {
+	cacheFixtureState.lateRoute = options.lateRoute ?? false;
+	cacheFixtureState.requireTitle = options.requireTitle ?? false;
+}
+
+/**
+ * The `wp/v2/late-route` endpoints, as listed in the index and OPTIONS.
+ * @return The endpoints.
+ */
+function lateRouteEndpoints() {
+	return [
+		{ methods: [ 'GET' ], args: {} },
+		{
+			methods: [ 'POST' ],
+			args: {
+				title: {
+					type: 'string',
+					required: cacheFixtureState.requireTitle,
+				},
+			},
+		},
+	];
+}
+
+/**
  * Handles `POST /wp-json/batch/v1` per {@link batchState}, running each item
  * as a real request against this same server, like WordPress dispatching
  * each sub-request internally.
@@ -531,7 +606,10 @@ async function handleBatch(
 			`${ baseUrlHolder.value }/wp-json${ item.path }`,
 			{
 				method,
-				headers: { 'content-type': 'application/json' },
+				headers: {
+					'content-type': 'application/json',
+					[ BATCH_ITEM_HEADER ]: '1',
+				},
 				body:
 					item.body === undefined
 						? undefined
@@ -560,6 +638,18 @@ export async function startFixture(): Promise< Fixture > {
 	const server = createServer( async ( req, res ) => {
 		const url = new URL( req.url ?? '/', 'http://localhost' );
 		const path = url.pathname;
+		if ( ! req.headers[ BATCH_ITEM_HEADER ] ) {
+			requestLog.push( {
+				method: req.method ?? 'GET',
+				path,
+				search: url.search,
+			} );
+			if ( latencyMs > 0 ) {
+				await new Promise( ( resolve ) =>
+					setTimeout( resolve, latencyMs )
+				);
+			}
+		}
 		if ( url.searchParams.has( '_envelope' ) ) {
 			enveloped.add( res );
 		}
@@ -576,6 +666,40 @@ export async function startFixture(): Promise< Fixture > {
 		if ( req.method === 'POST' && path === '/wp-json/batch/v1' ) {
 			await handleBatch( req, res );
 			return;
+		}
+
+		if (
+			path === '/wp-json/wp/v2/late-route' &&
+			cacheFixtureState.lateRoute
+		) {
+			if ( req.method === 'OPTIONS' ) {
+				send( res, 200, {
+					namespace: 'wp/v2',
+					methods: [ 'GET', 'POST' ],
+					endpoints: lateRouteEndpoints(),
+				} );
+				return;
+			}
+			if ( req.method === 'GET' ) {
+				send( res, 200, [ { id: 1, title: 'late' } ], {
+					'x-wp-total': '1',
+					'x-wp-totalpages': '1',
+				} );
+				return;
+			}
+			if ( req.method === 'POST' ) {
+				const body = await readBody( req );
+				if ( cacheFixtureState.requireTitle && ! body.title ) {
+					send( res, 400, {
+						code: 'rest_missing_callback_param',
+						message: 'Missing parameter(s): title',
+						data: { status: 400, params: [ 'title' ] },
+					} );
+					return;
+				}
+				send( res, 201, { id: 2, title: body.title ?? '' } );
+				return;
+			}
 		}
 
 		if ( req.method === 'HEAD' && path === '/' ) {
@@ -687,6 +811,15 @@ export async function startFixture(): Promise< Fixture > {
 									],
 								},
 							} ),
+					...( cacheFixtureState.lateRoute
+						? {
+								'/wp/v2/late-route': {
+									namespace: 'wp/v2',
+									methods: [ 'GET', 'POST' ],
+									endpoints: lateRouteEndpoints(),
+								},
+							}
+						: {} ),
 					'/wp/v2/widgets': {
 						namespace: 'wp/v2',
 						methods: [ 'GET', 'POST' ],

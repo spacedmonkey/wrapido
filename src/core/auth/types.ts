@@ -6,6 +6,12 @@
 export interface AuthProvider {
 	/** @return Headers to merge into an outgoing request to authenticate it. */
 	getHeaders: () => Promise< Record< string, string > >;
+	/**
+	 * Who these credentials authenticate as, for keying cached route data per
+	 * user (a site may register routes or args only for some users). Hashed
+	 * before it's stored, never written in plain text.
+	 */
+	cacheIdentity?: () => string;
 }
 
 /**

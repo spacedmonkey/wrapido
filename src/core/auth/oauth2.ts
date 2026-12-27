@@ -1,7 +1,7 @@
 /**
  * External dependencies
  */
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import http from 'node:http';
 
 /**
@@ -53,6 +53,14 @@ export class OAuth2AuthProvider implements AuthProvider {
 	/** @return An `Authorization: Bearer ...` header for the configured token. */
 	async getHeaders(): Promise< Record< string, string > > {
 		return { Authorization: `Bearer ${ this.accessToken }` };
+	}
+
+	/** @return A digest of the token (never the token itself), as a cache identity. */
+	cacheIdentity(): string {
+		return `oauth2:${ createHash( 'sha256' )
+			.update( this.accessToken )
+			.digest( 'hex' )
+			.slice( 0, 16 ) }`;
 	}
 }
 

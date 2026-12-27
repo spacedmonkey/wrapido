@@ -35,6 +35,7 @@ import {
 	OAUTH2_AUTH_TYPE,
 	type AuthType,
 } from './core/auth/types.js';
+import { cacheClear, cacheList, setCacheEnabled } from './core/cache.js';
 import { debugLog } from './core/debug.js';
 import {
 	formatErrorForDisplay,
@@ -48,7 +49,7 @@ import {
 	loadFileConfig,
 	userConfigPath,
 } from './core/file-config.js';
-import { setTruncateLength } from './core/formatter.js';
+import { formatOutput, setTruncateLength } from './core/formatter.js';
 import { printOutput } from './core/pager.js';
 import type { PagerFlags } from './core/pager.js';
 import { setUserTimeout } from './core/timeout.js';
@@ -110,6 +111,7 @@ const KNOWN_LONG_FLAGS = new Set( [
 	'no-color',
 	'pager',
 	'no-pager',
+	'no-cache',
 	'truncate-length',
 	'quiet',
 	'debug',
@@ -205,6 +207,7 @@ interface RawOptions {
 	timeout?: string;
 	color: boolean;
 	pager: boolean;
+	cache: boolean;
 	truncateLength: string;
 	quiet?: boolean;
 	debug?: boolean;
@@ -242,6 +245,7 @@ function applyFileConfig( options: RawOptions ): RawOptions {
 	set( 'timeout', values.timeout?.toString() );
 	set( 'color', values.color );
 	set( 'pager', values.pager );
+	set( 'cache', values.cache );
 	set( 'quiet', values.quiet );
 	set( 'debug', values.debug );
 	return merged;
@@ -281,6 +285,7 @@ function toGlobalFlags( options: RawOptions ): GlobalFlags {
 	}
 	// Every HTTP request this process makes honours --timeout.
 	setUserTimeout( timeout );
+	setCacheEnabled( options.cache !== false );
 	return {
 		url: options.url,
 		username: options.username,
@@ -297,6 +302,7 @@ function toGlobalFlags( options: RawOptions ): GlobalFlags {
 		timeout,
 		color: options.color && colorByDefault(),
 		pager: options.pager,
+		cache: options.cache !== false,
 		quiet: Boolean( options.quiet ),
 		debug: Boolean( options.debug ),
 	};
@@ -394,6 +400,66 @@ async function handleConfigCommand(
 			return 1;
 		}
 	}
+}
+
+const CACHE_USAGE = 'Usage: wrapido cache <list|clear> [<url>]';
+
+/**
+ * Handles `wrapido cache list|clear [<url>]`: shows or removes the on-disk
+ * lookup cache (each site's REST API root, index and route schemas). Never
+ * touches the REST API.
+ * @param args    The full positional argument list, starting with `cache`.
+ * @param options Commander's raw parsed options.
+ * @return The process exit code.
+ */
+async function handleCacheCommand(
+	args: string[],
+	options: RawOptions
+): Promise< number > {
+	const [ , sub, url, ...rest ] = args;
+	const json = agentMode() || options.format === 'json';
+	if (
+		( sub !== 'list' && sub !== 'clear' ) ||
+		rest.length > 0 ||
+		( sub === 'list' && url !== undefined )
+	) {
+		console.error(
+			errorText( new CliError( CACHE_USAGE ), options.format )
+		);
+		return 1;
+	}
+	if ( sub === 'list' ) {
+		const flags = toGlobalFlags( options );
+		const rows = cacheList();
+		if ( flags.format === 'table' && rows.length === 0 ) {
+			await printOutput( 'The lookup cache is empty.', flags );
+			return 0;
+		}
+		await printOutput(
+			await formatOutput( rows, {
+				format: flags.format,
+				fields: flags.fields,
+				field: flags.field,
+				color: flags.color,
+			} ),
+			flags
+		);
+		return 0;
+	}
+	// A positional <url> wins, then an explicit --url (never the saved
+	// default: a bare `cache clear` means everything).
+	const target = url ?? options.url;
+	const cleared = cacheClear( target );
+	console.log(
+		json
+			? JSON.stringify( { cleared } )
+			: pc.green(
+					`Success: cleared ${ cleared } cache entr${
+						cleared === 1 ? 'y' : 'ies'
+					}${ target ? ` for ${ target }` : '' }.`
+				)
+	);
+	return 0;
 }
 
 /**
@@ -509,6 +575,10 @@ program
 		'Never page output, even on a terminal (paging is already off for piped/non-interactive output)'
 	)
 	.option(
+		'--no-cache',
+		"Don't read the site's REST API root, index or route schemas from the lookup cache (they're still refreshed in it)"
+	)
+	.option(
 		'--truncate-length <n>',
 		'Max characters a table cell shows before truncating; 0 shows full values',
 		'50'
@@ -544,6 +614,8 @@ Examples:
   $ wrapido auth oauth2 login https://example.com --client-id=abc123
   $ wrapido auth oauth2 add https://example.com --client-id=abc123 --client-secret=xxxx
   $ wrapido config rotate-key
+  $ wrapido cache list
+  $ wrapido cache clear https://example.com
   $ wrapido version
   $ wrapido help wp/v2 posts list --url=https://example.com
   $ wrapido wp/v2 posts --help --url=https://example.com
@@ -590,6 +662,16 @@ run "wrapido <namespace> <route>" to see which ones a given route supports.
 					return;
 				}
 				process.exitCode = await handleConfigCommand( args, options );
+				return;
+			}
+
+			if ( args[ 0 ] === 'cache' ) {
+				if ( options.help ) {
+					await printOutput( CACHE_USAGE, toPagerFlags( options ) );
+					process.exitCode = 0;
+					return;
+				}
+				process.exitCode = await handleCacheCommand( args, options );
 				return;
 			}
 

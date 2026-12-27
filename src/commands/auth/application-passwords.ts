@@ -22,6 +22,8 @@ import {
 } from '../../core/auth/authorize.js';
 import { BasicAuthProvider } from '../../core/auth/basic.js';
 import { APPLICATION_PASSWORDS_AUTH_TYPE } from '../../core/auth/types.js';
+import { warmSiteCache } from '../../core/cache-warm.js';
+import { cacheClear } from '../../core/cache.js';
 import { WpRestClient } from '../../core/client.js';
 import { resolveApiRoot } from '../../core/discovery.js';
 import { CliError, WpApiError } from '../../core/errors.js';
@@ -256,6 +258,12 @@ async function handleLogin(
 		authMethod: 'application-password',
 		uuid: introspected?.uuid,
 	} );
+	await warmSiteCache(
+		parsed.url,
+		apiRoot,
+		new BasicAuthProvider( userLogin, password ),
+		flags.debug
+	);
 
 	const note = await revokePreviousLoginCredential(
 		previous,
@@ -328,6 +336,12 @@ async function handleAdd(
 		authMethod: verification.authMethod,
 		uuid: verification.uuid,
 	} );
+	await warmSiteCache(
+		parsed.url,
+		apiRoot,
+		new BasicAuthProvider( flags.username, flags.password ),
+		flags.debug
+	);
 
 	const successLine = success(
 		`Saved credentials for ${ flags.username }@${ normalizeSiteUrl(
@@ -415,6 +429,7 @@ async function handleRemove(
 	}
 
 	removeSiteCredential( parsed.url, APPLICATION_PASSWORDS_AUTH_TYPE );
+	cacheClear( parsed.url );
 
 	return { output: success( message ), exitCode: 0 };
 }
@@ -462,6 +477,7 @@ async function handleRemoveAll( flags: GlobalFlags ): Promise< AuthResult > {
 			}
 		}
 		removeSiteCredential( site.url, APPLICATION_PASSWORDS_AUTH_TYPE );
+		cacheClear( site.url );
 	}
 
 	const attempted = revokedCount + notRevokedCount;

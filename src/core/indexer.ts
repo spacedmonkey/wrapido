@@ -1,6 +1,8 @@
 /**
  * Internal dependencies
  */
+import { normalizeSiteUrl } from '../config.js';
+import { cacheGet, cacheSet, type CacheSite } from './cache.js';
 import type { WpRestClient } from './client.js';
 import { CliError } from './errors.js';
 import type { IndexResponse, Verb } from '../types.js';
@@ -37,6 +39,122 @@ const indexCache = new WeakMap<
 	WpRestClient,
 	Map< string, Promise< IndexResponse > >
 >();
+
+/**
+ * The `{ siteUrl, apiRoot }` pair a cache entry is filed under.
+ * @param siteUrl The site URL the user gave.
+ * @param apiRoot The REST API root it resolved to.
+ * @return The pair, with the site URL normalized when possible.
+ */
+export function cacheSite( siteUrl: string, apiRoot: string ): CacheSite {
+	let normalized = apiRoot;
+	try {
+		normalized = normalizeSiteUrl( siteUrl.trim() );
+	} catch {
+		// Keep the API root: the entry is still clearable by it.
+	}
+	return { siteUrl: normalized, apiRoot };
+}
+
+/**
+ * Whether a value read from the cache has the shape of a REST index.
+ * @param value The cached value.
+ * @return True when it has `namespaces` and `routes`.
+ */
+function isIndexShape( value: unknown ): value is IndexResponse {
+	const candidate = value as Partial< IndexResponse > | undefined;
+	return (
+		typeof candidate === 'object' &&
+		candidate !== null &&
+		Array.isArray( candidate.namespaces ) &&
+		typeof candidate.routes === 'object' &&
+		candidate.routes !== null
+	);
+}
+
+/** The site URL each client is working against, for filing cache entries. */
+const clientSites = new WeakMap< WpRestClient, string >();
+
+/**
+ * Records which site URL (as the user gave it) a client is working against,
+ * so cache entries it creates can be found by `wrapido cache clear <url>`.
+ * @param client  The REST client.
+ * @param siteUrl The site URL the user gave.
+ * @return The same client.
+ */
+export function bindClientSite(
+	client: WpRestClient,
+	siteUrl: string
+): WpRestClient {
+	clientSites.set( client, siteUrl );
+	return client;
+}
+
+/**
+ * The site URL a client was bound to with {@link bindClientSite}.
+ * @param client  The REST client.
+ * @param apiRoot The fallback when the client was never bound.
+ * @return The site URL.
+ */
+export function clientSite( client: WpRestClient, apiRoot: string ): string {
+	return clientSites.get( client ) ?? apiRoot;
+}
+
+/** Per-client, per-root promises for {@link loadIndex}, like `indexCache`. */
+const loadedIndexes = new WeakMap<
+	WpRestClient,
+	Map< string, Promise< IndexResponse > >
+>();
+
+/**
+ * The site's root REST index, served from the on-disk lookup cache (keyed by
+ * API root and who the client authenticates as) when a fresh copy is stored,
+ * otherwise fetched with {@link fetchIndex} and stored for next time.
+ * @param client          The REST client to fetch with.
+ * @param apiRoot         The resolved REST API root URL.
+ * @param options         Cache options.
+ * @param options.siteUrl The site URL the user gave, to file the entry under (default: the one bound with {@link bindClientSite}).
+ * @param options.refresh Skip the disk cache and fetch (then store) a fresh copy.
+ * @return The parsed index response.
+ */
+export function loadIndex(
+	client: WpRestClient,
+	apiRoot: string,
+	options: { siteUrl?: string; refresh?: boolean } = {}
+): Promise< IndexResponse > {
+	let byRoot = loadedIndexes.get( client );
+	if ( ! byRoot ) {
+		byRoot = new Map();
+		loadedIndexes.set( client, byRoot );
+	}
+	const existing = byRoot.get( apiRoot );
+	if ( existing && ! options.refresh ) {
+		return existing;
+	}
+	const key = `${ apiRoot }|${ client.cacheIdentity() }`;
+	const pending = ( async () => {
+		if ( ! options.refresh ) {
+			const cached = cacheGet< unknown >( 'index', key );
+			if ( isIndexShape( cached ) ) {
+				return cached;
+			}
+		}
+		const index = await fetchIndex( client, apiRoot );
+		cacheSet(
+			'index',
+			cacheSite(
+				options.siteUrl ?? clientSite( client, apiRoot ),
+				apiRoot
+			),
+			key,
+			index
+		);
+		return index;
+	} )();
+	pending.catch( () => byRoot.delete( apiRoot ) );
+	byRoot.set( apiRoot, pending );
+	return pending;
+}
 
 /**
  * Splits a path into its top-level `/`-separated segments, the way

@@ -1,4 +1,9 @@
 /**
+ * External dependencies
+ */
+import { createHash } from 'node:crypto';
+
+/**
  * WordPress dependencies
  */
 import { addQueryArgs } from '@wordpress/url';
@@ -145,6 +150,9 @@ export function responseFromEnvelope< T = unknown >(
 	};
 }
 
+/** HTTP methods that never change anything on the site. */
+const SAFE_METHODS = [ 'GET', 'HEAD', 'OPTIONS' ];
+
 /** Thin `fetch` wrapper that attaches auth headers and turns non-2xx responses into a `WpApiError`. */
 export class WpRestClient {
 	/**
@@ -166,13 +174,56 @@ export class WpRestClient {
 	}
 
 	/**
+	 * A digest of who this client authenticates as, so cached route data
+	 * (index, schemas) is kept per user without storing who that is.
+	 * @return A hex digest; the same for every unauthenticated client.
+	 */
+	cacheIdentity(): string {
+		const identity = this.auth
+			? ( this.auth.cacheIdentity?.() ?? 'custom' )
+			: 'anon';
+		return createHash( 'sha256' ).update( identity ).digest( 'hex' );
+	}
+
+	/**
+	 * How many state-changing requests (anything but GET/HEAD/OPTIONS) this
+	 * client has completed successfully, or that were sent outside it (see
+	 * {@link markMutation}). Once non-zero, re-running the command could
+	 * repeat a change, so cache recovery won't (see `commands/rest.ts`).
+	 */
+	successfulMutations = 0;
+
+	/** Records a state-changing request sent outside {@link request} (e.g. a streamed upload). */
+	markMutation(): void {
+		this.successfulMutations++;
+	}
+
+	/**
+	 * Issues an HTTP request against the REST API, JSON-encoding the body and
+	 * decoding the response, and counts it if it changed anything.
+	 * @param url     The absolute URL to request.
+	 * @param options Method, query params, body, headers, and timeout.
+	 * @return The response status, headers, and parsed JSON body.
+	 */
+	async request< T = unknown >(
+		url: string,
+		options: RequestOptions = {}
+	): Promise< WpResponse< T > > {
+		const response = await this.send< T >( url, options );
+		if ( ! SAFE_METHODS.includes( options.method ?? 'GET' ) ) {
+			this.successfulMutations++;
+		}
+		return response;
+	}
+
+	/**
 	 * Issues an HTTP request against the REST API, JSON-encoding the body and
 	 * decoding the response.
 	 * @param url     The absolute URL to request.
 	 * @param options Method, query params, body, headers, and timeout.
 	 * @return The response status, headers, and parsed JSON body.
 	 */
-	async request< T = unknown >(
+	private async send< T = unknown >(
 		url: string,
 		options: RequestOptions = {}
 	): Promise< WpResponse< T > > {

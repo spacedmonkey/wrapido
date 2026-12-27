@@ -19,6 +19,7 @@ const KEY_TYPES = {
 	timeout: 'number',
 	color: 'boolean',
 	pager: 'boolean',
+	cache: 'boolean',
 	quiet: 'boolean',
 	debug: 'boolean',
 	'use-auth': 'string',
