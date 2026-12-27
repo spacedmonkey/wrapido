@@ -42,7 +42,12 @@ import { debugLog } from '../core/debug.js';
 import { forgetApiRoot, resolveApiRootCached } from '../core/discovery.js';
 import { CliError, WpApiError, hintFor } from '../core/errors.js';
 import { fetchAllPages } from '../core/fetch-all.js';
-import { followCreatedLocation } from '../core/follow-location.js';
+import {
+	fetchCreatedLocation,
+	followCreatedLocation,
+	settleFollowedLocation,
+	type FollowedLocation,
+} from '../core/follow-location.js';
 import { formatOutput } from '../core/formatter.js';
 import { generateDefaultValue } from '../core/generate-defaults.js';
 import {
@@ -2845,12 +2850,19 @@ async function runRestCommandOnce(
 							bodyOverride: resolveBodyOverride( flags.body ),
 							responseFields: flags.fields,
 						} ),
-					finish: async ( response ) => {
-						const followed = await followCreatedLocation(
+					// Each created item's Location is fetched for every item of
+					// a batch at once (a few at a time), then any warning is
+					// printed item by item in order, exactly as before.
+					prefetch: ( response ) =>
+						fetchCreatedLocation(
 							client,
 							apiRoot,
 							response,
 							flags
+						),
+					finish: async ( response, _i, prefetched ) => {
+						const followed = settleFollowedLocation(
+							prefetched as FollowedLocation
 						);
 						return followed ? followed.body : response.body;
 					},

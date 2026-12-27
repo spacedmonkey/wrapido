@@ -3,6 +3,7 @@
  */
 import { sendBatchChunk } from '../core/batch.js';
 import type { WpRestClient, WpResponse } from '../core/client.js';
+import { mapWithConcurrency } from '../core/concurrency.js';
 import {
 	CliError,
 	errorHint,
@@ -70,6 +71,9 @@ export function describeShortfall(
 		.join( '; ' ) }.`;
 }
 
+/** How many of a batch's per-item follow-ups (see `batch.prefetch`) run at once. */
+const PREFETCH_CONCURRENCY = 5;
+
 export interface RunItemsOptions {
 	/** How many items to run (addressed by 0-based position). */
 	count: number;
@@ -85,7 +89,18 @@ export interface RunItemsOptions {
 	batch?: {
 		maxItems: number;
 		build: ( i: number ) => VerbRequest;
-		finish: ( response: WpResponse, i: number ) => Promise< unknown >;
+		/**
+		 * Optional silent per-item work (e.g. a follow-up GET) started for
+		 * every successful item of a batch at once, a few at a time, before
+		 * the items are finished one by one in order. Must not print or
+		 * throw: anything to report goes in its result, for `finish`.
+		 */
+		prefetch?: ( response: WpResponse, i: number ) => Promise< unknown >;
+		finish: (
+			response: WpResponse,
+			i: number,
+			prefetched?: unknown
+		) => Promise< unknown >;
 	};
 	/** Send the first item alone and rethrow its error as-is (generate's recovery needs it). */
 	firstAlone: boolean;
@@ -247,14 +262,28 @@ export async function runItems(
 				continue;
 			}
 
+			const { prefetch } = opts.batch;
+			const outcomeResults = outcome.results;
+			const prefetched = prefetch
+				? await mapWithConcurrency(
+						outcomeResults,
+						PREFETCH_CONCURRENCY,
+						( result, k ) =>
+							result instanceof Error
+								? Promise.resolve( undefined )
+								: prefetch( result, items[ k ] as number )
+					)
+				: [];
 			let anyFailed = false;
-			for ( const [ k, result ] of outcome.results.entries() ) {
+			for ( const [ k, result ] of outcomeResults.entries() ) {
 				const item = items[ k ] as number;
 				if ( result instanceof Error ) {
 					anyFailed = true;
 					reportItemError( result, item );
 				} else {
-					results.push( await opts.batch.finish( result, item ) );
+					results.push(
+						await opts.batch.finish( result, item, prefetched[ k ] )
+					);
 					succeeded.push( item );
 				}
 				opts.tick();
