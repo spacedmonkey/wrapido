@@ -76,7 +76,9 @@ const CONTEXTS: Context[] = [ 'view', 'edit', 'embed' ];
 
 /**
  * First-argument commands that never show a spinner or a human-mode
- * `notice`, so they skip loading `ora` (see `loadSpinnerLibrary`).
+ * `notice`, so they skip loading `ora` (see `loadSpinnerLibrary`). A command
+ * listed here must never call `spinner`/`notice`/`createProgressBar` in human
+ * mode: they throw an internal error when `ora` isn't loaded.
  */
 const COMMANDS_WITHOUT_SPINNERS = new Set< string | undefined >( [
 	'version',

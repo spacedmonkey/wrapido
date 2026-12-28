@@ -302,6 +302,8 @@ export async function prepareConfigStore(): Promise< void > {
 
 /**
  * The stored data, decrypted once per process (and again after a write).
+ * Callers share this one object (and the credential objects inside it), so
+ * treat it as read-only: change the store only through `writeStore`.
  * @return The stored config.
  */
 function storeData(): StoredConfig {

@@ -21,5 +21,7 @@ for ( const name of [
 
 // The CLI loads `ora` before any command that can show a spinner or a
 // human-mode notice (see `loadSpinnerLibrary`); do the same for unit tests
-// that call those helpers directly.
+// that call those helpers directly. A test that re-imports `ui.ts` after
+// `vi.resetModules()` gets a copy without `ora` loaded (ui.test.ts relies on
+// that to test the unloaded state).
 await ( await import( '../../src/ui.js' ) ).loadSpinnerLibrary();
