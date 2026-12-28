@@ -632,7 +632,14 @@ describe( 'reading the store without conf', () => {
 						.map( ( [ text ] ) => String( text ) )
 						.join( '' )
 						.replace( copy, '<dir>' )
-						.replace( /unreadable-\d+/, 'unreadable-<ts>' ),
+						.replace( /unreadable-\d+/, 'unreadable-<ts>' )
+						// The parser's message quotes the undecryptable bytes,
+						// which differ per run when a missing key file gets a
+						// fresh random key.
+						.replace(
+							/could not be read \(.*\) — /s,
+							'could not be read (<parse error>) — '
+						),
 					files: readdirSync( copy )
 						.map( ( name ) =>
 							name.replace( /unreadable-\d+/, 'unreadable-<ts>' )
