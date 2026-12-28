@@ -27,6 +27,8 @@ import {
 	setDefaults,
 	clearDefaults,
 	configFilePath,
+	loadConfStore,
+	prepareConfigStore,
 	rotateEncryptionKey,
 } from './config.js';
 import {
@@ -78,6 +80,12 @@ const CONTEXTS: Context[] = [ 'view', 'edit', 'embed' ];
  */
 const COMMANDS_WITHOUT_SPINNERS = new Set< string | undefined >( [
 	'version',
+	'config',
+] );
+
+/** First-argument commands that write the credential store. */
+const COMMANDS_THAT_WRITE_THE_STORE = new Set< string | undefined >( [
+	'auth',
 	'config',
 ] );
 const FORMATS: OutputFormat[] = [
@@ -569,6 +577,15 @@ run "wrapido <namespace> <route>" to see which ones a given route supports.
 		let options = rawOptions;
 		setColorEnabled( options.color && colorByDefault() );
 		try {
+			// Open the credential store before anything else prints, as
+			// importing it used to: `auth`/`config` write to it, so they get
+			// the full `conf` store; `version` never touches it; everything
+			// else only reads it (see config.ts).
+			if ( COMMANDS_THAT_WRITE_THE_STORE.has( args[ 0 ] ) ) {
+				await loadConfStore();
+			} else if ( args[ 0 ] !== 'version' ) {
+				await prepareConfigStore();
+			}
 			options = applyFileConfig( rawOptions );
 			// Spinners and human-mode notices need `ora`; load it only for
 			// commands that can show one (never in agent mode, `version` or

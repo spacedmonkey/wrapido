@@ -2,10 +2,19 @@
  * External dependencies
  */
 import Conf from 'conf';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createCipheriv, pbkdf2Sync, randomBytes } from 'node:crypto';
+import {
+	cpSync,
+	existsSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 /**
  * Internal dependencies
@@ -28,7 +37,29 @@ beforeAll( async () => {
 	tempDir = mkdtempSync( join( tmpdir(), 'wrapido-config-test-' ) );
 	process.env.WRAPIDO_CONFIG_DIR = tempDir;
 	configModule = await import( '../../src/config.js' );
+	// Tests write the store directly, as `auth`/`config` do once `cli.ts` has
+	// opened it for writing.
+	await configModule.loadConfStore();
 } );
+
+/**
+ * Imports a fresh copy of `config.ts` against `dir`, the way a new CLI
+ * process would open it (`configDir` is read once, at import time).
+ * @param dir The `WRAPIDO_CONFIG_DIR` to use.
+ * @return The fresh module.
+ */
+async function freshConfigModule(
+	dir: string
+): Promise< typeof import( '../../src/config.js' ) > {
+	const previous = process.env.WRAPIDO_CONFIG_DIR;
+	process.env.WRAPIDO_CONFIG_DIR = dir;
+	try {
+		vi.resetModules();
+		return await import( '../../src/config.js' );
+	} finally {
+		process.env.WRAPIDO_CONFIG_DIR = previous;
+	}
+}
 
 afterAll( () => {
 	rmSync( tempDir, { recursive: true, force: true } );
@@ -370,7 +401,7 @@ describe( 'site credentials: cross-type isolation', () => {
 } );
 
 describe( 'legacy sites shape migration', () => {
-	it( 'reads a pre-multi-auth-type flat sites entry as an application-passwords credential', () => {
+	it( 'reads a pre-multi-auth-type flat sites entry as an application-passwords credential', async () => {
 		const legacyUrl = 'https://legacy.example.com';
 
 		// Writes the OLD flat shape directly on disk, bypassing
@@ -399,8 +430,11 @@ describe( 'legacy sites shape migration', () => {
 			},
 		} );
 
+		// A new process reads what the older version left on disk.
+		const fresh = await freshConfigModule( configDir );
+		await fresh.prepareConfigStore();
 		expect(
-			configModule.getSiteCredential( legacyUrl, 'application-passwords' )
+			fresh.getSiteCredential( legacyUrl, 'application-passwords' )
 		).toEqual( {
 			username: 'legacy-admin',
 			password: 'legacy-pw',
@@ -408,7 +442,7 @@ describe( 'legacy sites shape migration', () => {
 			uuid: 'legacy-uuid',
 		} );
 		expect(
-			configModule.getSiteCredential( legacyUrl, 'oauth2' )
+			fresh.getSiteCredential( legacyUrl, 'oauth2' )
 		).toBeUndefined();
 	} );
 } );
@@ -498,5 +532,222 @@ describe( 'clearDefaults', () => {
 				'application-passwords'
 			)
 		).toBeDefined();
+	} );
+} );
+
+describe( 'reading the store without conf', () => {
+	const scratch: string[] = [];
+	afterAll( () => {
+		for ( const dir of scratch ) {
+			rmSync( dir, { recursive: true, force: true } );
+		}
+	} );
+
+	/**
+	 * A scratch config directory holding a store written by real `conf`.
+	 * @return The directory.
+	 */
+	async function storeWrittenByConf(): Promise< string > {
+		const dir = mkdtempSync( join( tmpdir(), 'wrapido-fast-read-' ) );
+		scratch.push( dir );
+		const writer = await freshConfigModule( dir );
+		await writer.loadConfStore();
+		writer.setDefaults( {
+			url: 'https://default.example',
+			username: 'me',
+		} );
+		writer.setSiteCredential(
+			'https://site.example',
+			'application-passwords',
+			{
+				username: 'admin',
+				password: 'aaaa bbbb',
+				authMethod: 'application-password',
+				uuid: 'u-1',
+			}
+		);
+		writer.setSiteCredential( 'https://site.example', 'oauth2', {
+			accessToken: 'token',
+			grantType: 'personal_token',
+			tokenType: 'bearer',
+		} );
+		return dir;
+	}
+
+	/**
+	 * Everything a read-only command can read from a store.
+	 * @param module The config module to read through.
+	 * @return The values.
+	 */
+	function readAll( module: typeof import( '../../src/config.js' ) ) {
+		return {
+			url: module.getDefaultUrl(),
+			username: module.getDefaultUsername(),
+			appPasswords: module.getSiteCredential(
+				'https://site.example',
+				'application-passwords'
+			),
+			oauth2: module.getSiteCredential(
+				'https://site.example',
+				'oauth2'
+			),
+			rows: module.listSiteCredentials(),
+		};
+	}
+
+	/**
+	 * Copies a config directory, so two modules can open identical stores.
+	 * @param dir The directory to copy.
+	 * @return The copy.
+	 */
+	function copyOf( dir: string ): string {
+		const copy = mkdtempSync( join( tmpdir(), 'wrapido-fast-read-' ) );
+		scratch.push( copy );
+		cpSync( dir, copy, { recursive: true } );
+		return copy;
+	}
+
+	/**
+	 * Opens a store both ways — the read-only path and the full `conf`
+	 * path — and returns what each read and printed.
+	 * @param dir The config directory (copied, so neither run sees the other's recovery).
+	 * @return The reads and stderr output of each path.
+	 */
+	async function readBothWays( dir: string ) {
+		const results = [];
+		for ( const open of [
+			'prepareConfigStore',
+			'loadConfStore',
+		] as const ) {
+			const copy = copyOf( dir );
+			const write = vi
+				.spyOn( process.stderr, 'write' )
+				.mockImplementation( () => true );
+			try {
+				const module = await freshConfigModule( copy );
+				await module[ open ]();
+				results.push( {
+					values: readAll( module ),
+					stderr: write.mock.calls
+						.map( ( [ text ] ) => String( text ) )
+						.join( '' )
+						.replace( copy, '<dir>' )
+						.replace( /unreadable-\d+/, 'unreadable-<ts>' ),
+					files: readdirSync( copy )
+						.map( ( name ) =>
+							name.replace( /unreadable-\d+/, 'unreadable-<ts>' )
+						)
+						.sort(),
+				} );
+			} finally {
+				write.mockRestore();
+			}
+		}
+		return results;
+	}
+
+	it( 'reads exactly what conf reads from a store conf wrote', async () => {
+		const [ fast, full ] = await readBothWays( await storeWrittenByConf() );
+		expect( fast ).toEqual( full );
+		expect( fast.values.url ).toBe( 'https://default.example' );
+		expect( fast.values.appPasswords?.uuid ).toBe( 'u-1' );
+		expect( fast.stderr ).toBe( '' );
+	} );
+
+	it( "reads a store encrypted with conf's legacy salt, through conf", async () => {
+		const dir = mkdtempSync( join( tmpdir(), 'wrapido-fast-read-' ) );
+		scratch.push( dir );
+		const key = randomBytes( 32 ).toString( 'hex' );
+		const iv = randomBytes( 16 );
+		const cipher = createCipheriv(
+			'aes-256-cbc',
+			pbkdf2Sync( key, iv.toString(), 10_000, 32, 'sha512' ),
+			iv
+		);
+		writeFileSync( join( dir, 'credential-key' ), key );
+		writeFileSync(
+			join( dir, 'credentials.json' ),
+			Buffer.concat( [
+				iv,
+				Buffer.from( ':' ),
+				cipher.update(
+					JSON.stringify( { url: 'https://legacy.example' } )
+				),
+				cipher.final(),
+			] )
+		);
+		const [ fast, full ] = await readBothWays( dir );
+		expect( fast ).toEqual( full );
+		expect( fast.values.url ).toBe( 'https://legacy.example' );
+	} );
+
+	it.each( [
+		[
+			'a key file that does not match',
+			( dir: string ) =>
+				writeFileSync(
+					join( dir, 'credential-key' ),
+					randomBytes( 32 ).toString( 'hex' )
+				),
+			true,
+		],
+		[
+			'a truncated store file',
+			( dir: string ) =>
+				writeFileSync(
+					join( dir, 'credentials.json' ),
+					readFileSync( join( dir, 'credentials.json' ) ).subarray(
+						0,
+						40
+					)
+				),
+			true,
+		],
+		[
+			'a missing key file',
+			( dir: string ) => rmSync( join( dir, 'credential-key' ) ),
+			true,
+		],
+		[
+			'an unencrypted store file',
+			( dir: string ) =>
+				writeFileSync(
+					join( dir, 'credentials.json' ),
+					JSON.stringify( { url: 'https://plain.example' } )
+				),
+			false,
+		],
+	] )( 'handles %s exactly as conf does', async ( _label, damage, warns ) => {
+		const dir = await storeWrittenByConf();
+		damage( dir );
+		const [ fast, full ] = await readBothWays( dir );
+		expect( fast ).toEqual( full );
+		expect( fast.stderr.includes( 'could not be read' ) ).toBe( warns );
+	} );
+
+	it( 'creates nothing when there is no store yet', async () => {
+		const dir = mkdtempSync( join( tmpdir(), 'wrapido-fast-read-' ) );
+		scratch.push( dir );
+		const module = await freshConfigModule( join( dir, 'wrapido' ) );
+		await module.prepareConfigStore();
+		expect( readAll( module ).url ).toBeUndefined();
+		expect( existsSync( join( dir, 'wrapido' ) ) ).toBe( false );
+	} );
+
+	it( 'sees a write made in the same process', async () => {
+		const module = await freshConfigModule( await storeWrittenByConf() );
+		await module.prepareConfigStore();
+		expect( module.getDefaultUrl() ).toBe( 'https://default.example' );
+		await module.loadConfStore();
+		module.setDefaults( { url: 'https://changed.example' } );
+		expect( module.getDefaultUrl() ).toBe( 'https://changed.example' );
+	} );
+
+	it( 'refuses to write before the store was opened for writing', async () => {
+		const module = await freshConfigModule( await storeWrittenByConf() );
+		await module.prepareConfigStore();
+		expect( () =>
+			module.setDefaults( { url: 'https://nope.example' } )
+		).toThrow( /Internal error/ );
 	} );
 } );

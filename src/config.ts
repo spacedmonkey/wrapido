@@ -1,8 +1,8 @@
 /**
  * External dependencies
  */
-import Conf from 'conf';
-import { randomBytes } from 'node:crypto';
+import type Conf from 'conf';
+import { createDecipheriv, pbkdf2Sync, randomBytes } from 'node:crypto';
 import {
 	existsSync,
 	mkdirSync,
@@ -13,7 +13,7 @@ import {
 	writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 /**
  * Internal dependencies
@@ -136,6 +136,22 @@ function confOptions(
 	};
 }
 
+/** The `Conf` class, once {@link loadConfStore} has imported it. */
+let ConfClass: typeof Conf | undefined;
+
+/**
+ * The imported `Conf` class.
+ * @return The class.
+ */
+function loadedConf(): typeof Conf {
+	if ( ! ConfClass ) {
+		throw new Error(
+			'Internal error: the credential store was written before loadConfStore() was awaited.'
+		);
+	}
+	return ConfClass;
+}
+
 /**
  * Constructs the real `Conf` instance, recovering instead of crashing if the
  * on-disk config file can't be decrypted/parsed with the current key (e.g.
@@ -151,8 +167,9 @@ function confOptions(
  * @return The constructed store.
  */
 function createStore(): Conf< StoredConfig > {
+	const ConfStore = loadedConf();
 	try {
-		return new Conf< StoredConfig >(
+		return new ConfStore< StoredConfig >(
 			confOptions( configDir, loadOrCreateEncryptionKey() )
 		);
 	} catch ( error ) {
@@ -173,7 +190,7 @@ function createStore(): Conf< StoredConfig > {
 				// below fail loudly too, rather than masking the original error.
 			}
 		}
-		return new Conf< StoredConfig >(
+		return new ConfStore< StoredConfig >(
 			confOptions( configDir, loadOrCreateEncryptionKey() )
 		);
 	}
@@ -187,10 +204,134 @@ function createStore(): Conf< StoredConfig > {
 // the owner on POSIX; Windows has no equivalent chmod bit, but the file still
 // sits under the user's own profile directory, which Windows protects via
 // NTFS ACLs by default.
-// `let`, not `const`: rotateEncryptionKey() below needs to repoint this at a
-// freshly-constructed instance, not just mutate the existing one's data (see
-// that function's own comment for why).
-let store = createStore();
+//
+// The store is opened lazily. `conf` costs ~25ms to import (it pulls in ajv
+// and semver, which this store never uses) and re-decrypts the whole file —
+// a 10,000-round pbkdf2 — on every `.get()`. So:
+//   - Reads go through one in-memory `snapshot`, decrypted once per process.
+//     Read-only commands get it from `readStoreFile()`, a reader for exactly
+//     the file shape `conf` writes, without importing `conf` at all.
+//   - Writes (`auth`, `config`) go through the real `Conf` instance, which
+//     `cli.ts` opens first with `loadConfStore()`; any write drops the
+//     snapshot so the next read sees it.
+//   - Any file the reader doesn't recognise (a missing key, a failed decrypt,
+//     invalid JSON, conf's legacy formats) falls back to the real `Conf`
+//     instance via `prepareConfigStore()`, so `createStore`'s recovery path
+//     behaves exactly as before.
+let confStore: Conf< StoredConfig > | undefined;
+let snapshot: StoredConfig | undefined;
+
+/** The on-disk path of the encrypted store. */
+const storeFilePath = resolve( configDir, `${ STORE_NAME }.json` );
+
+/**
+ * Reads the store the way `conf` does for the file it writes (`aes-256-cbc`,
+ * a 16-byte IV, `:`, then the ciphertext; the key derived with pbkdf2 using
+ * the IV as salt), without loading `conf`.
+ * @return The stored data (`{}` when there's no store file yet), or undefined
+ *         when the file needs the full `conf` path: no key file, an
+ *         unexpected format, a failed decrypt, or contents that aren't a
+ *         JSON object.
+ */
+function readStoreFile(): StoredConfig | undefined {
+	let data: Buffer;
+	try {
+		data = readFileSync( storeFilePath );
+	} catch ( error ) {
+		return ( error as NodeJS.ErrnoException ).code === 'ENOENT'
+			? {}
+			: undefined;
+	}
+	let key: string;
+	try {
+		key = readFileSync( keyFilePath, 'utf8' ).trim();
+	} catch {
+		return undefined;
+	}
+	if ( ! key || data.length <= 17 || data[ 16 ] !== 0x3a ) {
+		return undefined;
+	}
+	try {
+		const iv = data.subarray( 0, 16 );
+		const decipher = createDecipheriv(
+			'aes-256-cbc',
+			pbkdf2Sync( key, iv, 10_000, 32, 'sha512' ),
+			iv
+		);
+		const parsed: unknown = JSON.parse(
+			new TextDecoder().decode(
+				Buffer.concat( [
+					decipher.update( data.subarray( 17 ) ),
+					decipher.final(),
+				] )
+			)
+		);
+		return parsed && typeof parsed === 'object' && ! Array.isArray( parsed )
+			? ( parsed as StoredConfig )
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Opens the real `conf` store, for commands that write to it (`auth`,
+ * `config`) or when {@link readStoreFile} can't read the file. Safe to call
+ * more than once.
+ */
+export async function loadConfStore(): Promise< void > {
+	ConfClass ??= ( await import( 'conf' ) ).default;
+	confStore ??= createStore();
+	snapshot = undefined;
+}
+
+/**
+ * Makes the store readable for a command that only reads it: decrypts it
+ * once without `conf`, falling back to {@link loadConfStore} for anything
+ * {@link readStoreFile} doesn't handle.
+ */
+export async function prepareConfigStore(): Promise< void > {
+	if ( snapshot || confStore ) {
+		return;
+	}
+	snapshot = readStoreFile();
+	if ( ! snapshot ) {
+		await loadConfStore();
+	}
+}
+
+/**
+ * The stored data, decrypted once per process (and again after a write).
+ * @return The stored config.
+ */
+function storeData(): StoredConfig {
+	if ( ! snapshot ) {
+		snapshot = confStore ? confStore.store : readStoreFile();
+	}
+	if ( ! snapshot ) {
+		throw new Error(
+			'Internal error: the credential store was read before prepareConfigStore() was awaited.'
+		);
+	}
+	return snapshot;
+}
+
+/**
+ * Writes through the real `conf` store, then drops the read snapshot.
+ * @param write The change to make.
+ */
+function writeStore( write: ( store: Conf< StoredConfig > ) => void ): void {
+	if ( ! confStore ) {
+		throw new Error(
+			'Internal error: the credential store was written before loadConfStore() was awaited.'
+		);
+	}
+	try {
+		write( confStore );
+	} finally {
+		snapshot = undefined;
+	}
+}
 
 /**
  * Regenerates the local encryption key and re-encrypts the existing store
@@ -223,22 +364,29 @@ let store = createStore();
  * just-written new key file unable to decrypt it.
  */
 export function rotateEncryptionKey(): void {
-	const snapshot: StoredConfig = { ...store.store };
+	const ConfStore = loadedConf();
+	const store = confStore;
+	if ( ! store ) {
+		throw new Error(
+			'Internal error: the credential store was rotated before loadConfStore() was awaited.'
+		);
+	}
+	const current: StoredConfig = { ...store.store };
 	const newKey = randomBytes( 32 ).toString( 'hex' );
 
 	const stagingDir = mkdtempSync( join( configDir, '.rotate-key-' ) );
 	try {
-		const staged = new Conf< StoredConfig >(
+		const staged = new ConfStore< StoredConfig >(
 			confOptions( stagingDir, newKey )
 		);
-		staged.store = snapshot;
+		staged.store = current;
 
 		// Verify the staged store actually round-trips under the new key
 		// before committing anything real.
-		const verified = new Conf< StoredConfig >(
+		const verified = new ConfStore< StoredConfig >(
 			confOptions( stagingDir, newKey )
 		).store;
-		if ( JSON.stringify( verified ) !== JSON.stringify( snapshot ) ) {
+		if ( JSON.stringify( verified ) !== JSON.stringify( current ) ) {
 			throw new Error(
 				'Key rotation verification failed; the store was left unchanged.'
 			);
@@ -256,7 +404,8 @@ export function rotateEncryptionKey(): void {
 	// Repoint every exported function (they all close over this module-level
 	// binding) at the newly-keyed instance, so the SAME process reads/writes
 	// correctly immediately after rotation — not just the next invocation.
-	store = createStore();
+	confStore = createStore();
+	snapshot = undefined;
 }
 
 /**
@@ -266,7 +415,7 @@ export function rotateEncryptionKey(): void {
  */
 export function getDefaultUrl(): string | undefined {
 	const fromFile = getFileConfig()?.values.url;
-	return typeof fromFile === 'string' ? fromFile : store.get( 'url' );
+	return typeof fromFile === 'string' ? fromFile : storeData().url;
 }
 
 /**
@@ -274,7 +423,7 @@ export function getDefaultUrl(): string | undefined {
  * @return The stored username, or undefined if none is set.
  */
 export function getDefaultUsername(): string | undefined {
-	return store.get( 'username' );
+	return storeData().username;
 }
 
 /**
@@ -283,12 +432,14 @@ export function getDefaultUsername(): string | undefined {
  * @param values The url/username to persist.
  */
 export function setDefaults( values: StoredConfig ): void {
-	if ( values.url !== undefined ) {
-		store.set( 'url', values.url );
-	}
-	if ( values.username !== undefined ) {
-		store.set( 'username', values.username );
-	}
+	writeStore( ( store ) => {
+		if ( values.url !== undefined ) {
+			store.set( 'url', values.url );
+		}
+		if ( values.username !== undefined ) {
+			store.set( 'username', values.username );
+		}
+	} );
 }
 
 /**
@@ -296,13 +447,15 @@ export function setDefaults( values: StoredConfig ): void {
  * Does not touch credentials saved via `wrapido auth` — use `wrapido auth application-passwords remove` for those.
  */
 export function clearDefaults(): void {
-	store.delete( 'url' );
-	store.delete( 'username' );
+	writeStore( ( store ) => {
+		store.delete( 'url' );
+		store.delete( 'username' );
+	} );
 }
 
 /** Path to the on-disk config file backing this store, for `wrapido config get`'s display. */
 export function configFilePath(): string {
-	return store.path;
+	return confStore?.path ?? storeFilePath;
 }
 
 /**
@@ -349,13 +502,12 @@ function isLegacySiteCredentialShape(
  * {@link APPLICATION_PASSWORDS_AUTH_TYPE}). Writes always produce the new
  * shape (see `setSiteCredential`/`removeSiteCredential` below), so migration
  * only ever needs to handle what a previous version of this tool already
- * wrote — there's no explicit "on load" migration step since `conf` re-reads
- * from disk on every `.get()` rather than caching in memory, so every
- * accessor goes through this instead of a raw `store.get('sites')` call.
+ * wrote — there's no explicit "on load" migration step, so every accessor
+ * goes through this instead of reading `sites` directly.
  * @return The site credentials map, always in the current shape.
  */
 function readSites(): Record< string, PerSiteCredentials > {
-	const raw = store.get( 'sites' ) as
+	const raw = storeData().sites as
 		| Record< string, PerSiteCredentials | LegacyStoredSiteCredential >
 		| undefined;
 	const result: Record< string, PerSiteCredentials > = {};
@@ -442,7 +594,7 @@ export function setSiteCredential(
 		...sites[ key ],
 		[ authType ]: credential,
 	} as PerSiteCredentials;
-	store.set( 'sites', sites );
+	writeStore( ( store ) => store.set( 'sites', sites ) );
 }
 
 /**
@@ -470,7 +622,7 @@ export function removeSiteCredential(
 	} else {
 		sites[ key ] = rest;
 	}
-	store.set( 'sites', sites );
+	writeStore( ( store ) => store.set( 'sites', sites ) );
 	return true;
 }
 

@@ -23,6 +23,8 @@ The store lives in `~/.wrapido/` on every OS, next to your [`config.yml`](#yaml-
 | `~/.wrapido/credentials.json` | saved defaults (`config set`) and `wrapido auth` credentials, encrypted |
 | `~/.wrapido/credential-key` | the key that encrypts them |
 
+Both files are created the first time something is saved (`wrapido config set`, or `wrapido auth … login`/`add`); commands that only read the store never create them.
+
 It's per user: each account on the computer gets its own store in its own home directory, and both files are readable by their owner only (mode `0600`; the directory is created `0700`), so other users on the same machine can't read your saved sites or credentials. On Windows, `~` is your user profile folder, which Windows already restricts to you. `wrapido config get` prints the exact path. Set `WRAPIDO_CONFIG_DIR` to keep the store somewhere else, e.g. a throwaway directory for a script or a test run. It moves only the store; `config.yml` has its own override, `WRAPIDO_CONFIG_PATH`.
 
 !!! note "Credentials live under `wrapido auth`, not `wrapido config`"
