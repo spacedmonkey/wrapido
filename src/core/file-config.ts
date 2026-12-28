@@ -4,12 +4,12 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { parse as parseYaml } from 'yaml';
 
 /**
  * Internal dependencies
  */
 import { CliError } from './errors.js';
+import { lazyRequire } from './lazy.js';
 
 /** Global flags a config file may set, and the YAML type each must have. */
 const KEY_TYPES = {
@@ -90,7 +90,9 @@ function readConfigFile(
 ): Partial< Record< FileConfigKey, FileConfigValue > > {
 	let data: unknown;
 	try {
-		data = parseYaml( readFileSync( file, 'utf8' ) );
+		data = lazyRequire< typeof import( 'yaml' ) >( 'yaml' ).parse(
+			readFileSync( file, 'utf8' )
+		);
 	} catch ( error ) {
 		throw new CliError(
 			`Could not read config file ${ file }: ${

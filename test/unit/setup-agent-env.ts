@@ -18,3 +18,8 @@ for ( const name of [
 ] ) {
 	delete process.env[ name ];
 }
+
+// The CLI loads `ora` before any command that can show a spinner or a
+// human-mode notice (see `loadSpinnerLibrary`); do the same for unit tests
+// that call those helpers directly.
+await ( await import( '../../src/ui.js' ) ).loadSpinnerLibrary();

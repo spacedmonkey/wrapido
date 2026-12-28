@@ -1,16 +1,13 @@
 /**
  * External dependencies
  */
-import { flatten } from 'flat';
-import { json2csv } from 'json-2-csv';
 import { inspect } from 'node:util';
-import { table as renderTable, getBorderCharacters } from 'table';
-import { stringify as stringifyYaml } from 'yaml';
 
 /**
  * Internal dependencies
  */
 import { CliError } from './errors.js';
+import { lazyRequire } from './lazy.js';
 import type { OutputFormat } from '../types.js';
 import { agentMode, pc } from '../ui.js';
 
@@ -54,15 +51,28 @@ function asArray( data: unknown ): Record< string, unknown >[] {
 	return [];
 }
 
+/** `flat`'s `flatten` (ESM-only, so loaded with `await import()`). */
+type Flatten = typeof import( 'flat' ).flatten;
+
+/**
+ * Loads `flat`'s `flatten` the first time table/csv output needs it.
+ * @return The `flatten` function.
+ */
+async function loadFlatten(): Promise< Flatten > {
+	return ( await import( 'flat' ) ).flatten;
+}
+
 /**
  * Dot-flattens a row and, if `--fields` was given, picks just those flattened
  * keys — used for table/csv output, whose columns must be flat.
- * @param row    The row to flatten and filter.
- * @param fields The `--fields` list, or undefined to keep every column.
- * @param nested Fall back to the un-flattened value for a key naming a nested object (table only; csv can't hold one).
+ * @param flatten `flat`'s `flatten` (see {@link loadFlatten}).
+ * @param row     The row to flatten and filter.
+ * @param fields  The `--fields` list, or undefined to keep every column.
+ * @param nested  Fall back to the un-flattened value for a key naming a nested object (table only; csv can't hold one).
  * @return The flattened (and possibly filtered) row.
  */
 function selectFields(
+	flatten: Flatten,
 	row: Record< string, unknown >,
 	fields: string[] | undefined,
 	nested = false
@@ -281,7 +291,9 @@ export async function formatOutput(
 			);
 
 		case 'yaml':
-			return stringifyYaml( applyTopLevelFields( data, fields ) );
+			return lazyRequire< typeof import( 'yaml' ) >( 'yaml' ).stringify(
+				applyTopLevelFields( data, fields )
+			);
 
 		case 'raw':
 			return inspect( applyTopLevelFields( data, fields ), {
@@ -301,14 +313,17 @@ export async function formatOutput(
 		}
 
 		case 'csv': {
+			const flatten = await loadFlatten();
 			const rows = asArray( data ).map( ( row ) =>
-				selectFields( row, fields )
+				selectFields( flatten, row, fields )
 			);
 			if ( rows.length === 0 ) {
 				return '';
 			}
 			// Keys are already flattened via selectFields (using `flat`), so tell
 			// json-2-csv not to re-escape the literal dots in those header names.
+			const { json2csv } =
+				lazyRequire< typeof import( 'json-2-csv' ) >( 'json-2-csv' );
 			return await json2csv( rows, {
 				escapeHeaderNestedDots: false,
 				expandNestedObjects: false,
@@ -319,8 +334,9 @@ export async function formatOutput(
 			// Without --fields keep rows nested (top-level columns only) so a
 			// nested object/array renders as one JSON cell; --fields flattens
 			// for dotted paths.
+			const flatten = fields ? await loadFlatten() : undefined;
 			const rows = asArray( data ).map( ( row ) =>
-				fields ? selectFields( row, fields, true ) : row
+				flatten ? selectFields( flatten, row, fields, true ) : row
 			);
 			if ( rows.length === 0 ) {
 				return options.color ? pc.dim( 'No results.' ) : 'No results.';
@@ -342,6 +358,8 @@ export async function formatOutput(
 			// `ramac`'s mid-table join line uses "|" at the corners (meant for a
 			// separator between data rows); override it to "+" to match the
 			// header-separator look WP-CLI actually uses.
+			const { table: renderTable, getBorderCharacters } =
+				lazyRequire< typeof import( 'table' ) >( 'table' );
 			return renderTable( [ header, ...body ], {
 				border: {
 					...getBorderCharacters( 'ramac' ),

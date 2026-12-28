@@ -3,7 +3,6 @@
  */
 import { Command } from 'commander';
 import process from 'node:process';
-import { stringify as stringifyYaml } from 'yaml';
 
 /**
  * Internal dependencies
@@ -49,6 +48,7 @@ import {
 	userConfigPath,
 } from './core/file-config.js';
 import { setTruncateLength } from './core/formatter.js';
+import { lazyRequire } from './core/lazy.js';
 import { printOutput } from './core/pager.js';
 import type { PagerFlags } from './core/pager.js';
 import { setUserTimeout } from './core/timeout.js';
@@ -64,12 +64,22 @@ import {
 	agentMode,
 	agentModeReason,
 	colorByDefault,
+	loadSpinnerLibrary,
 	pc,
 	setColorEnabled,
 	setDebugOutput,
 } from './ui.js';
 
 const CONTEXTS: Context[] = [ 'view', 'edit', 'embed' ];
+
+/**
+ * First-argument commands that never show a spinner or a human-mode
+ * `notice`, so they skip loading `ora` (see `loadSpinnerLibrary`).
+ */
+const COMMANDS_WITHOUT_SPINNERS = new Set< string | undefined >( [
+	'version',
+	'config',
+] );
 const FORMATS: OutputFormat[] = [
 	'table',
 	'json',
@@ -560,6 +570,16 @@ run "wrapido <namespace> <route>" to see which ones a given route supports.
 		setColorEnabled( options.color && colorByDefault() );
 		try {
 			options = applyFileConfig( rawOptions );
+			// Spinners and human-mode notices need `ora`; load it only for
+			// commands that can show one (never in agent mode, `version` or
+			// `config`), and before the warning release below, so Node's
+			// held warnings from loading it print exactly as they used to.
+			if (
+				! agentMode() &&
+				! COMMANDS_WITHOUT_SPINNERS.has( args[ 0 ] )
+			) {
+				await loadSpinnerLibrary();
+			}
 			// --quiet (flag or config file) is known now: print or drop the
 			// Node warnings held since startup (see core/warnings.ts).
 			releaseProcessWarnings( Boolean( options.quiet ) );
@@ -570,7 +590,9 @@ run "wrapido <namespace> <route>" to see which ones a given route supports.
 				const versionText = {
 					json: () => JSON.stringify( { version: pkg.version } ),
 					yaml: () =>
-						stringifyYaml( { version: pkg.version } ).trimEnd(),
+						lazyRequire< typeof import( 'yaml' ) >( 'yaml' )
+							.stringify( { version: pkg.version } )
+							.trimEnd(),
 				}[ options.format as string ];
 				await printOutput(
 					versionText ? versionText() : pkg.version,
