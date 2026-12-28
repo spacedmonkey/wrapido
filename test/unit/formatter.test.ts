@@ -1,12 +1,17 @@
 /**
  * External dependencies
  */
+import { getBorderCharacters, table } from 'table';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 /**
  * Internal dependencies
  */
-import { formatOutput, setTruncateLength } from '../../src/core/formatter.js';
+import {
+	formatOutput,
+	renderSingleWidthTable,
+	setTruncateLength,
+} from '../../src/core/formatter.js';
 
 const posts = [
 	{ id: 1, title: { rendered: 'Hello' }, link: 'https://example.com/1' },
@@ -330,5 +335,185 @@ describe( 'formatOutput in agent mode', () => {
 			}
 		);
 		expect( out ).toBe( '{"rendered":"Hi"}' );
+	} );
+} );
+
+describe( 'renderSingleWidthTable', () => {
+	/**
+	 * What the `table` package renders for a grid, with formatOutput's options.
+	 * @param grid The header row followed by the data rows.
+	 * @return The rendered table, or 'THROWS' if `table` rejects the grid.
+	 */
+	function viaTable( grid: string[][] ): string {
+		try {
+			return table( grid, {
+				border: {
+					...getBorderCharacters( 'ramac' ),
+					joinLeft: '+',
+					joinRight: '+',
+					joinJoin: '+',
+				},
+				drawHorizontalLine: ( index, size ) =>
+					index === 0 || index === 1 || index === size,
+			} );
+		} catch {
+			return 'THROWS';
+		}
+	}
+
+	/**
+	 * The fast renderer on a grid whose header is shown as-is.
+	 * @param grid The header row followed by the data rows.
+	 * @return The rendered table, or undefined when it defers to `table`.
+	 */
+	function fast( grid: string[][] ): string | undefined {
+		const [ header = [], ...body ] = grid;
+		return renderSingleWidthTable( header, header, body );
+	}
+
+	const SINGLE_WIDTH_RANGES = [
+		[ 0x20, 0x7e ],
+		[ 0xa0, 0x24f ],
+		[ 0x2010, 0x2027 ],
+		[ 0x2030, 0x205e ],
+	];
+
+	it( 'renders every single-width character exactly as table does', () => {
+		const mismatches: string[] = [];
+		for ( const [ low, high ] of SINGLE_WIDTH_RANGES as [
+			number,
+			number,
+		][] ) {
+			for ( let code = low; code <= high; code++ ) {
+				const char = String.fromCodePoint( code );
+				for ( const grid of [
+					[ [ 'h' ], [ char ] ],
+					[
+						[ 'head', 'x' ],
+						[ char, 'y' ],
+					],
+					[ [ 'h' ], [ char.repeat( 3 ) ] ],
+					[ [ char ], [ 'a wider cell' ] ],
+					[
+						[ `a${ char }b`, char ],
+						[ 'z', `longer${ char }` ],
+					],
+				] ) {
+					if ( fast( grid ) !== viaTable( grid ) ) {
+						mismatches.push( code.toString( 16 ) );
+						break;
+					}
+				}
+			}
+		}
+		expect( mismatches ).toEqual( [] );
+	} );
+
+	it( 'matches table on random grids, and defers whenever a cell is outside the safe set', () => {
+		const safe = [
+			'a',
+			'Z',
+			'0',
+			' ',
+			'-',
+			'|',
+			'+',
+			'é',
+			'ß',
+			'Œ',
+			'’',
+			'“',
+			'…',
+			'—',
+			'•',
+			'‰',
+			'©',
+			'®',
+			'\u00ad',
+			'',
+		];
+		const unsafe = [
+			'漢',
+			'😀',
+			'👨‍👩‍👧',
+			'e\u0301',
+			'\u200b',
+			'🇬🇧',
+			'Ａ',
+			'\ud800',
+			'\t',
+			'\n',
+			'\u001b[1m',
+			'©\ufe0f',
+			'\u2028',
+			'\u0378',
+			'\u0300',
+		];
+		let seed = 42;
+		const random = ( n: number ) => {
+			seed = ( seed * 1103515245 + 12345 ) % 2147483648;
+			return seed % n;
+		};
+		let fastPaths = 0;
+		for ( let i = 0; i < 3000; i++ ) {
+			const withUnsafe = random( 4 ) === 0;
+			const columns = 1 + random( 5 );
+			const grid = Array.from( { length: 2 + random( 6 ) }, () =>
+				Array.from( { length: columns }, () =>
+					Array.from( { length: random( 8 ) }, () =>
+						withUnsafe && random( 3 ) === 0
+							? unsafe[ random( unsafe.length ) ]
+							: safe[ random( safe.length ) ]
+					).join( '' )
+				)
+			);
+			const isSafe = grid.every( ( row ) =>
+				row.every( ( cell ) =>
+					[ ...cell ].every( ( char ) => safe.includes( char ) )
+				)
+			);
+			const rendered = fast( grid );
+			if ( isSafe ) {
+				fastPaths++;
+				expect( rendered ).toBe( viaTable( grid ) );
+			} else {
+				expect( rendered ).toBeUndefined();
+			}
+		}
+		expect( fastPaths ).toBeGreaterThan( 2000 );
+	} );
+
+	it( 'pads a bold header by its plain width, as table does', () => {
+		const columns = [ 'id', 'title' ];
+		const header = columns.map(
+			( name ) => `\u001b[1m${ name }\u001b[22m`
+		);
+		const body = [
+			[ '1', 'Hello there' ],
+			[ '22', 'Hi' ],
+		];
+		expect( renderSingleWidthTable( columns, header, body ) ).toBe(
+			viaTable( [ header, ...body ] )
+		);
+	} );
+
+	it( 'defers zero columns and ragged rows to table', () => {
+		expect( renderSingleWidthTable( [], [], [ [] ] ) ).toBeUndefined();
+		expect(
+			renderSingleWidthTable( [ 'a', 'b' ], [ 'a', 'b' ], [ [ '1' ] ] )
+		).toBeUndefined();
+	} );
+
+	it( 'renders empty cells and a header-only grid like table', () => {
+		for ( const grid of [
+			[ [ '' ], [ '' ] ],
+			[
+				[ 'a', '' ],
+				[ '', 'b' ],
+			],
+			[ [ 'only' ] ],
+		] ) {
+			expect( fast( grid ) ).toBe( viaTable( grid ) );
+		}
 	} );
 } );
