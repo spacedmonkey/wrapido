@@ -643,7 +643,11 @@ describe( 'reading the store without conf', () => {
 				write.mockRestore();
 			}
 		}
-		return results;
+		const [ fast, full ] = results;
+		if ( ! fast || ! full ) {
+			throw new Error( 'expected two runs' );
+		}
+		return [ fast, full ] as const;
 	}
 
 	it( 'reads exactly what conf reads from a store conf wrote', async () => {
