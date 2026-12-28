@@ -1,10 +1,15 @@
 /**
  * External dependencies
  */
-import cliProgress from 'cli-progress';
+import type * as CliProgress from 'cli-progress';
 import { clearLine, cursorTo } from 'node:readline';
-import ora, { type Ora } from 'ora';
+import type { Ora } from 'ora';
 import picocolors from 'picocolors';
+
+/**
+ * Internal dependencies
+ */
+import { lazyRequire } from './core/lazy.js';
 
 // Every colorized call site in this codebase imports `pc` from here (rather
 // than straight from `picocolors`) so that `setColorEnabled` - called once,
@@ -107,6 +112,31 @@ export function setDebugOutput( enabled: boolean ): void {
 	debugOutput = enabled;
 }
 
+/** `ora`, once {@link loadSpinnerLibrary} has loaded it. */
+let oraModule: typeof import( 'ora' ).default | undefined;
+
+/**
+ * Loads `ora` (ESM-only, so it can't be required synchronously). `cli.ts`
+ * awaits this before running any command that can show a spinner or a
+ * `notice` in human mode; agent mode and `version`/`config` never load it.
+ */
+export async function loadSpinnerLibrary(): Promise< void > {
+	oraModule ??= ( await import( 'ora' ) ).default;
+}
+
+/**
+ * The loaded `ora`.
+ * @return The `ora` factory.
+ */
+function loadedOra(): typeof import( 'ora' ).default {
+	if ( ! oraModule ) {
+		throw new Error(
+			'Internal error: the spinner library was used before loadSpinnerLibrary() was awaited.'
+		);
+	}
+	return oraModule;
+}
+
 /**
  * Starts a terminal spinner, unless spinners are disabled (`--quiet`, agent mode or `--debug`).
  * @param text    Label shown next to the spinner.
@@ -118,7 +148,7 @@ export function spinner( text: string, enabled: boolean ): Ora | undefined {
 		return undefined;
 	}
 	// isEnabled is forced on: humans keep spinners even when piped (as always).
-	return ora( { text, isEnabled: true } ).start();
+	return loadedOra()( { text, isEnabled: true } ).start();
 }
 
 /**
@@ -164,7 +194,7 @@ export function notice( message: string, enabled: boolean ): void {
 		process.stderr.write( `${ message }\n` );
 		return;
 	}
-	ora().info( message );
+	loadedOra()().info( message );
 }
 
 /** A running progress bar, as returned by {@link createProgressBar}. */
@@ -195,7 +225,7 @@ export interface ProgressBar {
  * the percentage, a `[===>   ]`-style ASCII bar, and elapsed/estimated
  * time — reproduced here with `cli-progress`'s own preset mechanism.
  */
-const WP_CLI_PROGRESS_PRESET: cliProgress.Preset = {
+const WP_CLI_PROGRESS_PRESET: CliProgress.Preset = {
 	barCompleteChar: '=',
 	barIncompleteChar: ' ',
 	format: '{msg}  {percentage}% [{bar}] {duration_formatted} / {eta_formatted}',
@@ -253,6 +283,8 @@ export function createProgressBar(
 			},
 		};
 	}
+	const cliProgress =
+		lazyRequire< typeof import( 'cli-progress' ) >( 'cli-progress' );
 	const bar = new cliProgress.SingleBar(
 		{
 			hideCursor: true,

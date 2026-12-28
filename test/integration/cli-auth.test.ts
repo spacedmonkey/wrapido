@@ -5,7 +5,16 @@ import { existsSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { fileURLToPath } from 'node:url';
+import {
+	afterAll,
+	afterEach,
+	beforeAll,
+	beforeEach,
+	describe,
+	expect,
+	it,
+} from 'vitest';
 
 /**
  * Internal dependencies
@@ -528,5 +537,152 @@ describe( 'config store recovery', () => {
 		} finally {
 			await rm( recoveryDir, { recursive: true, force: true } );
 		}
+	} );
+} );
+
+describe( 'config store: opened only when a command needs it', () => {
+	let dir: string;
+
+	beforeEach( async () => {
+		dir = await mkdtemp( join( tmpdir(), 'wrapido-lazy-store-it-' ) );
+	} );
+
+	afterEach( async () => {
+		await rm( dir, { recursive: true, force: true } );
+	} );
+
+	/**
+	 * Runs the CLI against this test's own config directory.
+	 * @param args CLI arguments.
+	 * @param env  Extra environment variables.
+	 * @return The execa result promise.
+	 */
+	function run( args: string[], env: Record< string, string > = {} ) {
+		return runCli( args, { env: { WRAPIDO_CONFIG_DIR: dir, ...env } } );
+	}
+
+	/**
+	 * Stores an Application Password for the fixture site.
+	 */
+	async function storeCredential() {
+		const added = await run( [
+			'auth',
+			'application-passwords',
+			'add',
+			fixture.baseUrl,
+			'--username=admin',
+			'--password=secret-app-pw',
+		] );
+		expect( added.exitCode ).toBe( 0 );
+	}
+
+	it( 'does not create the store or its key for commands that only read it', async () => {
+		const storeDir = join( dir, 'not-yet' );
+		const env = { WRAPIDO_CONFIG_DIR: storeDir };
+		expect( ( await runCli( [ 'version' ], { env } ) ).exitCode ).toBe( 0 );
+		const list = await runCli(
+			[
+				'wp/v2',
+				'widgets',
+				'list',
+				`--url=${ fixture.baseUrl }`,
+				'--quiet',
+			],
+			{ env }
+		);
+		expect( list.exitCode ).toBe( 0 );
+		expect( existsSync( storeDir ) ).toBe( false );
+	} );
+
+	it( 'decrypts the store once per command', async () => {
+		await storeCredential();
+		const counter = fileURLToPath(
+			new URL( './fixtures/count-pbkdf2.cjs', import.meta.url )
+		);
+		const list = await run(
+			[
+				'wp/v2',
+				'widgets',
+				'list',
+				`--url=${ fixture.baseUrl }`,
+				'--quiet',
+			],
+			{ NODE_OPTIONS: `--require=${ counter }` }
+		);
+		expect( list.exitCode ).toBe( 0 );
+		expect( list.stderr ).toMatch( /^pbkdf2Sync calls: 1$/m );
+	} );
+
+	it( 'reads and writes a stored credential from every entry point', async () => {
+		await storeCredential();
+		const list = await run( [ 'auth', 'application-passwords', 'list' ] );
+		expect( list.stdout ).toContain( 'admin' );
+		const config = await run( [ 'config', 'get' ] );
+		expect( config.exitCode ).toBe( 0 );
+		const help = await run( [
+			'help',
+			'wp/v2',
+			`--url=${ fixture.baseUrl }`,
+		] );
+		expect( help.exitCode ).toBe( 0 );
+
+		const authenticatedList = () =>
+			run( [
+				'wp/v2',
+				'widgets',
+				'list',
+				`--url=${ fixture.baseUrl }`,
+				'--debug',
+			] );
+		expect( ( await authenticatedList() ).stderr ).toContain(
+			'Authorization: Basic <redacted>'
+		);
+		expect( ( await run( [ 'config', 'rotate-key' ] ) ).exitCode ).toBe(
+			0
+		);
+		const afterRotation = await authenticatedList();
+		expect( afterRotation.exitCode ).toBe( 0 );
+		expect( afterRotation.stderr ).toContain(
+			'Authorization: Basic <redacted>'
+		);
+	} );
+
+	it( 'warns about an unreadable store on a command that reads it, not on version', async () => {
+		expect(
+			( await run( [ 'config', 'set', '--url=https://example.com' ] ) )
+				.exitCode
+		).toBe( 0 );
+		writeFileSync(
+			join( dir, 'credentials.json' ),
+			Buffer.from( [ 0, 1, 2, 3, 255, 254 ] )
+		);
+
+		const version = await run( [ 'version' ] );
+		expect( version.exitCode ).toBe( 0 );
+		expect( version.stderr ).not.toContain( 'could not be read' );
+
+		const list = await run( [
+			'wp/v2',
+			'widgets',
+			'list',
+			`--url=${ fixture.baseUrl }`,
+			'--quiet',
+		] );
+		expect( list.exitCode ).toBe( 0 );
+		expect( list.stderr ).toContain( 'could not be read' );
+		expect(
+			readdirSync( dir ).some( ( name ) =>
+				name.includes( '.unreadable-' )
+			)
+		).toBe( true );
+	} );
+
+	it( 'never loads the spinner library in agent mode (so Node prints no JSON-module warning)', async () => {
+		const list = await run(
+			[ 'wp/v2', 'widgets', 'list', `--url=${ fixture.baseUrl }` ],
+			{ WRAPIDO_AGENT: '1' }
+		);
+		expect( list.exitCode ).toBe( 0 );
+		expect( list.stderr ).not.toContain( 'ExperimentalWarning' );
 	} );
 } );

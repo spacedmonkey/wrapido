@@ -1,16 +1,13 @@
 /**
  * External dependencies
  */
-import { flatten } from 'flat';
-import { json2csv } from 'json-2-csv';
 import { inspect } from 'node:util';
-import { table as renderTable, getBorderCharacters } from 'table';
-import { stringify as stringifyYaml } from 'yaml';
 
 /**
  * Internal dependencies
  */
 import { CliError } from './errors.js';
+import { lazyRequire } from './lazy.js';
 import type { OutputFormat } from '../types.js';
 import { agentMode, pc } from '../ui.js';
 
@@ -54,15 +51,28 @@ function asArray( data: unknown ): Record< string, unknown >[] {
 	return [];
 }
 
+/** `flat`'s `flatten` (ESM-only, so loaded with `await import()`). */
+type Flatten = typeof import( 'flat' ).flatten;
+
+/**
+ * Loads `flat`'s `flatten` the first time table/csv output needs it.
+ * @return The `flatten` function.
+ */
+async function loadFlatten(): Promise< Flatten > {
+	return ( await import( 'flat' ) ).flatten;
+}
+
 /**
  * Dot-flattens a row and, if `--fields` was given, picks just those flattened
  * keys — used for table/csv output, whose columns must be flat.
- * @param row    The row to flatten and filter.
- * @param fields The `--fields` list, or undefined to keep every column.
- * @param nested Fall back to the un-flattened value for a key naming a nested object (table only; csv can't hold one).
+ * @param flatten `flat`'s `flatten` (see {@link loadFlatten}).
+ * @param row     The row to flatten and filter.
+ * @param fields  The `--fields` list, or undefined to keep every column.
+ * @param nested  Fall back to the un-flattened value for a key naming a nested object (table only; csv can't hold one).
  * @return The flattened (and possibly filtered) row.
  */
 function selectFields(
+	flatten: Flatten,
 	row: Record< string, unknown >,
 	fields: string[] | undefined,
 	nested = false
@@ -91,12 +101,46 @@ function selectFields(
  * @return `value` with disallowed control characters removed.
  */
 function sanitizeForTable( value: string ): string {
-	return Array.from( value.replace( /\r\n?/g, '\n' ) )
-		.filter( ( char ) => {
-			const code = char.codePointAt( 0 ) ?? 0;
-			return code === 10 || code >= 32;
-		} )
-		.join( '' );
+	// Code points below 32 are single UTF-16 code units, never half of a
+	// surrogate pair, so plain (non-`u`) regexes remove exactly them.
+	return value
+		.replace( /\r\n?/g, '\n' )
+		.replace( /[\u0000-\u0009\u000B-\u001F]/g, '' );
+}
+
+/**
+ * Truncation helper for table cells: when `text` is longer than `limit` code
+ * points, returns its first `keep` code points; otherwise undefined. Walks
+ * only as far as it needs to, rather than splitting a whole (possibly huge)
+ * post body into an array of code points to count them.
+ * @param text  The cell text.
+ * @param limit The longest the cell may be, in code points.
+ * @param keep  How many code points to keep when it's longer (at most `limit`).
+ * @return The kept prefix, or undefined when `text` fits.
+ */
+function truncatedPrefix(
+	text: string,
+	limit: number,
+	keep: number
+): string | undefined {
+	// Code points never outnumber UTF-16 code units.
+	if ( text.length <= limit ) {
+		return undefined;
+	}
+	let count = 0;
+	let offset = 0;
+	let cut = 0;
+	for ( const char of text ) {
+		if ( count === keep ) {
+			cut = offset;
+		}
+		count++;
+		if ( count > limit ) {
+			return text.slice( 0, cut );
+		}
+		offset += char.length;
+	}
+	return undefined;
 }
 
 /** Default longest cell (in characters) a table shows before truncating with an ellipsis. */
@@ -134,22 +178,26 @@ function stringifyCell( value: unknown, truncate: boolean ): string {
 	if ( typeof value === 'object' ) {
 		const json = JSON.stringify( value );
 		const closer = Array.isArray( value ) ? '...]' : '...}';
-		// Array.from counts code points, so emoji aren't split mid-surrogate.
-		const chars = Array.from( json );
-		return limit > 0 && chars.length > limit
-			? `${ chars
-					.slice( 0, Math.max( 0, limit - closer.length ) )
-					.join( '' ) }${ closer }`
-			: json;
+		// Truncation counts code points, so emoji aren't split mid-surrogate.
+		const head =
+			limit > 0
+				? truncatedPrefix(
+						json,
+						limit,
+						Math.max( 0, limit - closer.length )
+					)
+				: undefined;
+		return head === undefined ? json : `${ head }${ closer }`;
 	}
 	const text = sanitizeForTable( String( value ) )
 		.replace( /\s+/g, ' ' )
 		.trim();
-	// Array.from counts code points, so emoji aren't split mid-surrogate.
-	const chars = Array.from( text );
-	return limit > 0 && chars.length > limit
-		? `${ chars.slice( 0, Math.max( 0, limit - 1 ) ).join( '' ) }…`
-		: text;
+	// Truncation counts code points, so emoji aren't split mid-surrogate.
+	const head =
+		limit > 0
+			? truncatedPrefix( text, limit, Math.max( 0, limit - 1 ) )
+			: undefined;
+	return head === undefined ? text : `${ head }…`;
 }
 
 /** Path segments never followed when rebuilding a nested `--fields` pick. */
@@ -244,6 +292,76 @@ function applyTopLevelFields(
 }
 
 /**
+ * Text made only of characters that the `table` package renders exactly one
+ * column wide, with no wrapping, escaping or width quirks: printable ASCII,
+ * Latin-1 and Latin Extended-A/B (`U+00A0`–`U+024F`), and General Punctuation
+ * dashes, quotes, bullets and the like (`U+2010`–`U+2027`, `U+2030`–`U+205E`).
+ * `formatter.test.ts` re-verifies every one of these characters against the
+ * real `table`, so an upgrade that changes how it measures them fails there.
+ */
+const SINGLE_WIDTH_TEXT =
+	/^[\u0020-\u007E\u00A0-\u024F\u2010-\u2027\u2030-\u205E]*$/;
+
+/**
+ * Renders the table `formatOutput` would get from the `table` package, for
+ * the common case where every cell is {@link SINGLE_WIDTH_TEXT}: each cell's
+ * width is then just its length, so the layout needs no measuring, wrapping
+ * or slicing — which is most of what `table` spends its time on (it wraps
+ * every cell with `slice-ansi`, ~0.5ms per row of a typical post listing).
+ * Anything else (wide CJK, emoji, combining marks, …) is left to `table`.
+ * Exported only for `formatter.test.ts`'s equivalence tests.
+ * @internal
+ * @param columns The plain column names (they set the header's width).
+ * @param header  The header cells as displayed (bold when colour is on).
+ * @param body    The data rows, one display string per column.
+ * @return The rendered table, or undefined when `table` must render it.
+ */
+export function renderSingleWidthTable(
+	columns: string[],
+	header: string[],
+	body: string[][]
+): string | undefined {
+	const rows = [ columns, ...body ];
+	if (
+		columns.length === 0 ||
+		header.length !== columns.length ||
+		! rows.every(
+			( row ) =>
+				row.length === columns.length &&
+				row.every( ( cell ) => SINGLE_WIDTH_TEXT.test( cell ) )
+		)
+	) {
+		return undefined;
+	}
+	const widths = columns.map( () => 0 );
+	for ( const row of rows ) {
+		row.forEach( ( cell, c ) => {
+			widths[ c ] = Math.max( widths[ c ] as number, cell.length );
+		} );
+	}
+	const rule = `+${ widths.map( ( w ) => '-'.repeat( w + 2 ) ).join( '+' ) }+`;
+	const line = ( cells: string[], plain: string[] ) =>
+		`| ${ cells
+			.map(
+				( cell, c ) =>
+					cell +
+					' '.repeat(
+						( widths[ c ] as number ) -
+							( plain[ c ] as string ).length
+					)
+			)
+			.join( ' | ' ) } |`;
+	// Rules above the header, below it, and at the bottom (the last two are
+	// one line when there are no data rows), as formatOutput's
+	// `drawHorizontalLine` asks `table` for.
+	const lines = [ rule, line( header, columns ), rule ];
+	if ( body.length > 0 ) {
+		lines.push( ...body.map( ( row ) => line( row, row ) ), rule );
+	}
+	return `${ lines.join( '\n' ) }\n`;
+}
+
+/**
  * Renders a REST API response body per `--format` (table/json/csv/yaml/ids/count/raw),
  * applying `--fields`/`--field` selection along the way.
  * @param data    The parsed response body to render.
@@ -281,7 +399,9 @@ export async function formatOutput(
 			);
 
 		case 'yaml':
-			return stringifyYaml( applyTopLevelFields( data, fields ) );
+			return lazyRequire< typeof import( 'yaml' ) >( 'yaml' ).stringify(
+				applyTopLevelFields( data, fields )
+			);
 
 		case 'raw':
 			return inspect( applyTopLevelFields( data, fields ), {
@@ -301,14 +421,17 @@ export async function formatOutput(
 		}
 
 		case 'csv': {
+			const flatten = await loadFlatten();
 			const rows = asArray( data ).map( ( row ) =>
-				selectFields( row, fields )
+				selectFields( flatten, row, fields )
 			);
 			if ( rows.length === 0 ) {
 				return '';
 			}
 			// Keys are already flattened via selectFields (using `flat`), so tell
 			// json-2-csv not to re-escape the literal dots in those header names.
+			const { json2csv } =
+				lazyRequire< typeof import( 'json-2-csv' ) >( 'json-2-csv' );
 			return await json2csv( rows, {
 				escapeHeaderNestedDots: false,
 				expandNestedObjects: false,
@@ -319,8 +442,9 @@ export async function formatOutput(
 			// Without --fields keep rows nested (top-level columns only) so a
 			// nested object/array renders as one JSON cell; --fields flattens
 			// for dotted paths.
+			const flatten = fields ? await loadFlatten() : undefined;
 			const rows = asArray( data ).map( ( row ) =>
-				fields ? selectFields( row, fields, true ) : row
+				flatten ? selectFields( flatten, row, fields, true ) : row
 			);
 			if ( rows.length === 0 ) {
 				return options.color ? pc.dim( 'No results.' ) : 'No results.';
@@ -336,12 +460,18 @@ export async function formatOutput(
 					stringifyCell( row[ c ], options.truncate !== false )
 				)
 			);
+			const simple = renderSingleWidthTable( columns, header, body );
+			if ( simple !== undefined ) {
+				return simple;
+			}
 			// WP-CLI's own tables use a plain ASCII +/-/| border with rules only
 			// around the header (not between every data row) — match that look
 			// instead of the `table` package's default Unicode box-drawing style.
 			// `ramac`'s mid-table join line uses "|" at the corners (meant for a
 			// separator between data rows); override it to "+" to match the
 			// header-separator look WP-CLI actually uses.
+			const { table: renderTable, getBorderCharacters } =
+				lazyRequire< typeof import( 'table' ) >( 'table' );
 			return renderTable( [ header, ...body ], {
 				border: {
 					...getBorderCharacters( 'ramac' ),
